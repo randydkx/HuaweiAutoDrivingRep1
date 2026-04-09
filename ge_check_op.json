@@ -1,0 +1,52 @@
+{
+    "graph_id": 2,
+    "op": [
+        {
+            "error_type": "infer_shape_error",
+            "input0": {
+                "data_type": "DT_BFLOAT16",
+                "layout": "ND",
+                "shape": [
+                    2304,
+                    3,
+                    2,
+                    14,
+                    14
+                ]
+            },
+            "input1": {
+                "data_type": "DT_INT32",
+                "layout": "ND",
+                "shape": [
+                    5
+                ]
+            },
+            "input2": {
+                "data_type": "DT_BFLOAT16",
+                "layout": "ND",
+                "shape": [
+                    2304,
+                    1280,
+                    1,
+                    1,
+                    1
+                ]
+            },
+            "name": "Conv3DBackpropFilter3",
+            "output0": {
+                "data_type": "DT_FLOAT",
+                "layout": "ND",
+                "shape": [
+                    1280,
+                    3,
+                    2,
+                    14,
+                    14
+                ]
+            },
+            "reason": "InferShapeFailed!",
+            "type": "Conv3DBackpropFilter"
+        }
+    ],
+    "session_id": 2
+}

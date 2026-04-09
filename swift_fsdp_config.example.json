@@ -1,0 +1,20 @@
+{
+  "fsdp": "shard_grad_op auto_wrap",
+  "fsdp_config": {
+    "fsdp_version": 2,
+    "reshard_after_forward": false,
+    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+    "transformer_layer_cls_to_wrap": [
+      "Qwen2_5_VLDecoderLayer",
+      "Qwen2_5_VLVisionBlock"
+    ],
+    "backward_prefetch": "backward_pre",
+    "forward_prefetch": false,
+    "limit_all_gathers": true,
+    "use_orig_params": true,
+    "cpu_ram_efficient_loading": false,
+    "sync_module_states": true,
+    "activation_checkpointing": false,
+    "state_dict_type": "SHARDED_STATE_DICT"
+  }
+}
