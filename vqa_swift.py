@@ -1,6 +1,7 @@
 import copy
 import gc
 import json
+import math
 import os
 import re
 import sys
@@ -15,7 +16,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image, ImageOps
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoModelForImageTextToText, AutoProcessor, TrainerCallback
+
+try:
+	from peft import PeftModel
+except ImportError:
+	PeftModel = None
 
 from rope2d import get_rope_index_2, get_rope_index_25, get_rope_index_3
 
@@ -26,12 +32,43 @@ except ImportError:
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+	sys.path.insert(0, str(PROJECT_ROOT))
+
+from navsim_data import prepare_mixed_vqa_training_set, prepare_supervised_splits, prepare_trajectory_eval_split
+from qwen_sft.metrics.metric import (
+	average_displacement_error,
+	evaluate_prediction_pairs,
+	final_displacement_error,
+	format_metrics,
+	parse_planning_output,
+	parse_trajectory_points,
+)
+
+try:
+	import wandb
+	WANDB_AVAILABLE = True
+except ImportError:
+	wandb = None
+	WANDB_AVAILABLE = False
+
 DEFAULT_MODEL_PATH = "/home/ma-user/work/model/qwen2_5_vl_7b/qwen/Qwen2.5-VL-7B-Instruct"
 DEFAULT_TRAIN_JSONL_PATH = "/home/ma-user/work/data/dataset_navsim_recogdrive_updated.singleturn_sft.jsonl"
+DEFAULT_COC_JSONL_PATH = "/home/ma-user/work/data/navsim_coc_42106_updated.jsonl"
+DEFAULT_TRAJECTORY_MIX_TRAIN_PATH = "/home/ma-user/work/data/navsim_traj_85k.train.jsonl"
+DEFAULT_TRAJECTORY_EVAL_JSONL_PATH = "/home/ma-user/work/data/navsim_traj_85k.eval.jsonl"
+DEFAULT_TRAJECTORY_EVAL_SOURCE_PATH = "/home/ma-user/work/data/navsim_1view_4s_onlytraj_668k.json"
 DEFAULT_OUTPUT_DIR = "/cache/output/qwen_vqa_swift_full"
 DEFAULT_MAX_TOKENS = 6000
 DEFAULT_GENERATION_EVAL_EXAMPLES = 10
-DEFAULT_EVAL_GENERATION_MAX_NEW_TOKENS = 1024 * 6
+DEFAULT_EVAL_GENERATION_MAX_NEW_TOKENS = 1024 * 4
+DEFAULT_STEP_GENERATION_MAX_SAMPLES = 10
+DEFAULT_STEP_GENERATION_MAX_NEW_TOKENS = 256
+STRICT_TRAJECTORY_OUTPUT_PATTERN = re.compile(
+	r"^\s*(?:trajectory\s*:\s*)?(?P<traj>[-+0-9eE.,\s]+)\s*$",
+	re.IGNORECASE,
+)
+TRAJECTORY_ASSISTANT_PREFIX = "trajectory:"
 
 
 @dataclass
@@ -40,6 +77,20 @@ class TrainConfig:
 	train_jsonl_path: str = DEFAULT_TRAIN_JSONL_PATH
 	output_dir: str = DEFAULT_OUTPUT_DIR
 	dataset_name: str = "recogdrive"
+	task_name: str = "vqa"
+	waypoint_count: int = 8
+	split_mode: str = "interval"
+	split_interval: int = 500
+	train_split_path: str = ""
+	eval_split_path: str = ""
+	mixing_ratio: str = ""
+	mix_traj_source_path: str = ""
+	mix_traj_source_pre_split: bool = False
+	trajectory_eval_source_path: str = ""
+	trajectory_eval_jsonl_path: str = ""
+	trajectory_eval_split_interval: int = 500
+	trajectory_eval_max_samples: int = 0
+	train_traj_first_steps: int = 0
 	tuner_type: str = "full"
 	per_device_train_batch_size: int = 1
 	per_device_eval_batch_size: int = 1
@@ -86,6 +137,8 @@ class TrainConfig:
 	max_length: int = DEFAULT_MAX_TOKENS
 	max_generation_evaluation_examples: int = DEFAULT_GENERATION_EVAL_EXAMPLES
 	generation_max_new_tokens: int = DEFAULT_EVAL_GENERATION_MAX_NEW_TOKENS
+	step_generation_max_samples: int = DEFAULT_STEP_GENERATION_MAX_SAMPLES
+	step_generation_max_new_tokens: int = DEFAULT_STEP_GENERATION_MAX_NEW_TOKENS
 	dataset_num_proc: int = 1
 	gradient_checkpointing: bool = True
 	ddp_backend: str = "hccl"
@@ -95,6 +148,7 @@ class TrainConfig:
 	auto_resume: bool = True
 	wandb_run_id: Optional[str] = None
 	wandb_resume: Optional[str] = None
+	wandb_prediction_table_rows: int = 20
 
 	def to_dict(self) -> Dict[str, Any]:
 		return asdict(self)
@@ -105,6 +159,18 @@ def parse_bool_env(name: str, default: bool) -> bool:
 	if value is None:
 		return default
 	return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def normalize_optional_env_var(name: str) -> Optional[str]:
+	value = os.environ.get(name)
+	if value is None:
+		return None
+	stripped = value.strip()
+	if not stripped:
+		os.environ.pop(name, None)
+		return None
+	os.environ[name] = stripped
+	return stripped
 
 
 def register_resume_safe_globals() -> None:
@@ -149,6 +215,12 @@ def is_rank_zero() -> bool:
 	return int(os.environ.get("RANK", "0")) == 0
 
 
+def distributed_barrier_if_initialized() -> None:
+	if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+		return
+	torch.distributed.barrier()
+
+
 def wait_for_file(path: Path, timeout_seconds: int = 600) -> None:
 	start = time.time()
 	while time.time() - start < timeout_seconds:
@@ -175,6 +247,65 @@ def write_json(path: Path, payload: Dict[str, Any]) -> None:
 	with path.open("w", encoding="utf-8") as handle:
 		json.dump(payload, handle, ensure_ascii=False, indent=2)
 		handle.write("\n")
+
+
+def append_jsonl_record(path: Path, row: Dict[str, Any]) -> None:
+	path.parent.mkdir(parents=True, exist_ok=True)
+	with path.open("a", encoding="utf-8") as handle:
+		handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def format_numeric_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
+	formatted: Dict[str, Any] = {}
+	for key, value in metrics.items():
+		if isinstance(value, float):
+			formatted[key] = round(value, 6)
+		else:
+			formatted[key] = value
+	return formatted
+
+
+def is_wandb_scalar(value: Any) -> bool:
+	return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def get_active_wandb_run():
+	if not WANDB_AVAILABLE:
+		return None
+	return getattr(wandb, "run", None)
+
+
+def log_wandb_metrics(metrics: Dict[str, Any], step: int) -> None:
+	run = get_active_wandb_run()
+	if run is None:
+		return
+	payload = {key: value for key, value in metrics.items() if is_wandb_scalar(value)}
+	if not payload:
+		return
+	run.log(payload, step=step)
+
+
+def build_wandb_prediction_table(
+	label: str,
+	prediction_rows: List[Dict[str, Any]],
+	limit: int,
+):
+	run = get_active_wandb_run()
+	if run is None:
+		return None
+	table = wandb.Table(columns=["evaluation_label", "id", "prompt", "prediction", "reference", "ade", "fde", "image"])
+	for row in list(prediction_rows)[:limit]:
+		table.add_data(
+			label,
+			row.get("id"),
+			row.get("human_prompt"),
+			row.get("generated_answer"),
+			row.get("reference_answer"),
+			row.get("ade"),
+			row.get("fde"),
+			json.dumps(row.get("image"), ensure_ascii=False),
+		)
+	return table
 
 
 def parse_global_step(record: Dict[str, Any]) -> Optional[int]:
@@ -222,14 +353,36 @@ def get_last_human_prompt(conversations: List[Dict[str, Any]]) -> str:
 	return ""
 
 
-def prepare_generation_source(sample: Dict[str, Any]) -> Tuple[Dict[str, Any], str, str]:
+def prepare_generation_source(
+	sample: Dict[str, Any],
+	assistant_prefix: Optional[str] = None,
+) -> Tuple[Dict[str, Any], str, str]:
 	prepared = copy.deepcopy(sample)
 	conversations = copy.deepcopy(prepared.get("conversations", []))
 	reference = get_reference_answer(conversations)
 	if conversations and conversations[-1].get("from") == "gpt":
 		conversations.pop()
+	if assistant_prefix:
+		conversations.append({"from": "gpt", "value": assistant_prefix})
 	prepared["conversations"] = conversations
 	return prepared, get_last_human_prompt(conversations), reference
+
+
+def resolve_generation_assistant_prefix(metric_mode: str) -> Optional[str]:
+	if str(metric_mode).strip().lower() == "trajectory":
+		return TRAJECTORY_ASSISTANT_PREFIX
+	return None
+
+
+def format_generation_text_for_metrics(generated_text: str, assistant_prefix: Optional[str]) -> str:
+	if not assistant_prefix:
+		return generated_text.strip()
+	stripped_text = generated_text.strip()
+	if not stripped_text:
+		return assistant_prefix
+	if stripped_text.lower().startswith(assistant_prefix.lower()):
+		return stripped_text
+	return f"{assistant_prefix}{stripped_text}"
 
 
 def get_generation_device() -> torch.device:
@@ -274,17 +427,28 @@ def materialize_generation_messages(messages: List[Dict[str, Any]]) -> List[Dict
 	return resolved_messages
 
 
-def prepare_generation_inputs(processor: AutoProcessor, sample: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
+def prepare_generation_inputs(
+	processor: AutoProcessor,
+	sample: Dict[str, Any],
+	device: torch.device,
+	assistant_prefix: Optional[str] = None,
+) -> Dict[str, Any]:
 	messages = build_messages(sample, sample.get("data_path", ""))
 	messages = materialize_generation_messages(messages)
-	prepared = processor.apply_chat_template(
-		messages,
-		add_generation_prompt=True,
-		tokenize=True,
-		return_dict=True,
-		return_tensors="pt",
-		video_fps=2,
-	)
+	apply_chat_template_kwargs = {
+		"add_generation_prompt": not assistant_prefix,
+		"tokenize": True,
+		"return_dict": True,
+		"return_tensors": "pt",
+		"video_fps": 2,
+	}
+	if assistant_prefix:
+		apply_chat_template_kwargs["continue_final_message"] = True
+	try:
+		prepared = processor.apply_chat_template(messages, **apply_chat_template_kwargs)
+	except TypeError:
+		apply_chat_template_kwargs.pop("continue_final_message", None)
+		prepared = processor.apply_chat_template(messages, **apply_chat_template_kwargs)
 	keep_keys = {
 		"input_ids", "attention_mask",
 		"pixel_values", "image_grid_thw",
@@ -303,7 +467,7 @@ def prepare_generation_inputs(processor: AutoProcessor, sample: Dict[str, Any], 
 
 
 def load_generation_checkpoint(summary_row: Optional[Dict[str, Any]], output_dir: Path) -> Optional[Path]:
-	for key in ["best_model_checkpoint", "last_model_checkpoint"]:
+	for key in ["last_model_checkpoint", "best_model_checkpoint"]:
 		if summary_row is not None and summary_row.get(key):
 			path = Path(str(summary_row[key]))
 			if path.exists():
@@ -312,6 +476,38 @@ def load_generation_checkpoint(summary_row: Optional[Dict[str, Any]], output_dir
 	if checkpoints:
 		return checkpoints[-1]
 	return None
+
+
+def load_generation_model_for_export(config: TrainConfig, checkpoint_path: Path):
+	load_kwargs = {
+		"dtype": torch.bfloat16 if config.bf16 else torch.float32,
+		"trust_remote_code": True,
+		"low_cpu_mem_usage": True,
+		"attn_implementation": config.attn_implementation,
+	}
+
+	def _load_base_model(model_path: Path | str):
+		try:
+			return AutoModelForImageTextToText.from_pretrained(str(model_path), **load_kwargs)
+		except Exception as exc:
+			if "low_cpu_mem_usage" not in str(exc):
+				raise
+			fallback_kwargs = dict(load_kwargs)
+			fallback_kwargs.pop("low_cpu_mem_usage", None)
+			return AutoModelForImageTextToText.from_pretrained(str(model_path), **fallback_kwargs)
+
+	if (checkpoint_path / "adapter_config.json").is_file():
+		if PeftModel is None:
+			raise ImportError("peft is required to load adapter-only checkpoints for export")
+		base_model = _load_base_model(config.model_path)
+		try:
+			return PeftModel.from_pretrained(base_model, str(checkpoint_path), is_trainable=False)
+		except Exception as exc:
+			if "low_cpu_mem_usage" not in str(exc):
+				raise
+			return PeftModel.from_pretrained(base_model, str(checkpoint_path))
+
+	return _load_base_model(checkpoint_path)
 
 
 def export_generation_results(
@@ -348,13 +544,7 @@ def export_generation_results(
 		padding_side="right",
 		use_fast=False,
 	)
-	model = AutoModelForImageTextToText.from_pretrained(
-		str(checkpoint_path),
-		dtype=torch.bfloat16 if config.bf16 else torch.float32,
-		trust_remote_code=True,
-		low_cpu_mem_usage=True,
-		attn_implementation=config.attn_implementation,
-	)
+	model = load_generation_model_for_export(config, checkpoint_path)
 	model.to(device)
 	model.eval()
 
@@ -362,11 +552,12 @@ def export_generation_results(
 	evaluation_name = (
 		evaluation_rows[-1]["evaluation_name"] if evaluation_rows else f"eval_0000_step_{step}"
 	)
+	assistant_prefix = resolve_generation_assistant_prefix("trajectory" if config.task_name in {"traj", "trajectory"} else "")
 	generation_rows: List[Dict[str, Any]] = []
 	for sample in eval_records:
 		try:
-			source, human_prompt, reference = prepare_generation_source(sample)
-			inputs = prepare_generation_inputs(processor, source, device)
+			source, human_prompt, reference = prepare_generation_source(sample, assistant_prefix=assistant_prefix)
+			inputs = prepare_generation_inputs(processor, source, device, assistant_prefix=assistant_prefix)
 			with torch.inference_mode():
 				generated_ids = model.generate(
 					**inputs,
@@ -378,6 +569,7 @@ def export_generation_results(
 				generated_ids[0, prompt_len:],
 				skip_special_tokens=True,
 			).strip()
+			generated_answer = format_generation_text_for_metrics(generated_answer, assistant_prefix)
 			generation_rows.append(
 				{
 					"id": sample.get("id"),
@@ -422,6 +614,511 @@ def export_generation_results(
 	print(
 		f"=== 生成式评估结果已导出: file={generations_path}, samples={len(generation_rows)}, checkpoint={checkpoint_path} ==="
 	)
+
+
+def normalize_trajectory_points(
+	points: Optional[List[Tuple[float, float]]],
+	expected_waypoint_count: int,
+) -> List[Tuple[float, float]]:
+	if not points or len(points) != expected_waypoint_count:
+		return []
+	return [(float(x_value), float(y_value)) for x_value, y_value in points]
+
+
+def extract_eval_trajectory_points(text: str, expected_waypoint_count: int) -> List[Tuple[float, float]]:
+	if not isinstance(text, str):
+		return []
+
+	stripped_text = text.strip()
+	if not stripped_text:
+		return []
+
+	parsed = parse_planning_output(stripped_text)
+	trajectory = parsed.get("trajectory") if isinstance(parsed, dict) else None
+	strict_planning_points = normalize_trajectory_points(trajectory, expected_waypoint_count)
+	if strict_planning_points and stripped_text.lower().startswith("coc:"):
+		return strict_planning_points
+
+	match = STRICT_TRAJECTORY_OUTPUT_PATTERN.fullmatch(stripped_text)
+	if match is None:
+		return []
+	strict_points = parse_trajectory_points(match.group("traj").strip())
+	return normalize_trajectory_points(strict_points, expected_waypoint_count)
+
+
+def summarize_trajectory_metrics(
+	generation_rows: List[Dict[str, Any]],
+	expected_waypoint_count: int,
+) -> Dict[str, Any]:
+	total_count = len(generation_rows)
+	valid_prediction_count = 0
+	valid_reference_count = 0
+	waypoint_match_count = 0
+	ade_values: List[float] = []
+	fde_values: List[float] = []
+
+	for row in generation_rows:
+		prediction_points = extract_eval_trajectory_points(row.get("generated_answer", ""), expected_waypoint_count)
+		reference_points = extract_eval_trajectory_points(row.get("reference_answer", ""), expected_waypoint_count)
+		prediction_is_valid = len(prediction_points) == expected_waypoint_count
+		reference_is_valid = len(reference_points) == expected_waypoint_count
+		if prediction_is_valid:
+			valid_prediction_count += 1
+		if reference_is_valid:
+			valid_reference_count += 1
+		if prediction_is_valid:
+			waypoint_match_count += 1
+		ade = average_displacement_error(prediction_points, reference_points) if prediction_is_valid and reference_is_valid else None
+		fde = final_displacement_error(prediction_points, reference_points) if prediction_is_valid and reference_is_valid else None
+		if ade is not None:
+			ade_values.append(float(ade))
+		if fde is not None:
+			fde_values.append(float(fde))
+
+	if total_count == 0:
+		return {
+			"sample_count": 0,
+			"valid_format_rate": 0.0,
+			"reference_valid_rate": 0.0,
+			"waypoint_count_accuracy": 0.0,
+			"trajectory_ade": 0.0,
+			"trajectory_fde": 0.0,
+		}
+
+	return {
+		"sample_count": total_count,
+		"valid_format_rate": valid_prediction_count / total_count,
+		"reference_valid_rate": valid_reference_count / total_count,
+		"waypoint_count_accuracy": waypoint_match_count / total_count,
+		"trajectory_ade": sum(ade_values) / len(ade_values) if ade_values else 0.0,
+		"trajectory_fde": sum(fde_values) / len(fde_values) if fde_values else 0.0,
+	}
+
+
+def get_generation_eval_targets(
+	config: TrainConfig,
+	prepared_paths: Dict[str, Path],
+	online: bool = False,
+) -> List[Dict[str, Any]]:
+	def resolve_max_samples(configured_max_samples: int) -> int:
+		if not online:
+			return configured_max_samples
+		if configured_max_samples > 0:
+			if config.step_generation_max_samples > 0:
+				return min(configured_max_samples, config.step_generation_max_samples)
+			return configured_max_samples
+		return config.step_generation_max_samples
+
+	generation_max_new_tokens = (
+		config.step_generation_max_new_tokens if online else config.generation_max_new_tokens
+	)
+	targets: List[Dict[str, Any]] = []
+	if config.task_name == "coc":
+		targets.append(
+			{
+				"label": "task_eval",
+				"path": prepared_paths["eval_split_path"],
+				"metric_mode": "planning",
+				"max_samples": resolve_max_samples(config.max_evaluation_examples),
+				"generation_max_new_tokens": generation_max_new_tokens,
+			}
+		)
+	elif config.task_name in {"traj", "trajectory"}:
+		targets.append(
+			{
+				"label": "task_eval",
+				"path": prepared_paths["eval_split_path"],
+				"metric_mode": "trajectory",
+				"max_samples": resolve_max_samples(config.max_evaluation_examples),
+				"generation_max_new_tokens": generation_max_new_tokens,
+			}
+		)
+
+	trajectory_eval_path = prepared_paths.get("trajectory_eval_path")
+	if trajectory_eval_path is not None and trajectory_eval_path.exists():
+		label = "trajectory_transfer" if config.task_name == "vqa" else "navsim_transfer"
+		targets.append(
+			{
+				"label": label,
+				"path": trajectory_eval_path,
+				"metric_mode": "trajectory",
+				"max_samples": resolve_max_samples(config.trajectory_eval_max_samples),
+				"generation_max_new_tokens": generation_max_new_tokens,
+			}
+		)
+	return targets
+
+
+def evaluate_generation_metrics(
+	generation_rows: List[Dict[str, Any]],
+	metric_mode: str,
+	expected_waypoint_count: int,
+) -> Dict[str, Any]:
+	if metric_mode == "planning":
+		predictions = [str(row.get("generated_answer", "")) for row in generation_rows]
+		references = [str(row.get("reference_answer", "")) for row in generation_rows]
+		return format_metrics(
+			evaluate_prediction_pairs(
+				predictions,
+				references,
+				expected_waypoint_count=expected_waypoint_count,
+			)
+		)
+	return format_numeric_metrics(summarize_trajectory_metrics(generation_rows, expected_waypoint_count))
+
+
+def unwrap_generation_model(model):
+	current = model
+	visited: set[int] = set()
+	while current is not None and id(current) not in visited:
+		visited.add(id(current))
+		next_model = getattr(current, "module", None)
+		if next_model is None or not hasattr(next_model, "generate"):
+			break
+		current = next_model
+	return current
+
+
+def get_model_device(model) -> torch.device:
+	for parameter in model.parameters():
+		return parameter.device
+	return torch.device("cpu")
+
+
+def run_generation_eval_target(
+	model,
+	processor,
+	config: TrainConfig,
+	run_name: str,
+	target: Dict[str, Any],
+	global_step: int,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+	eval_path = Path(target["path"])
+	eval_records = read_jsonl(eval_path)
+	max_samples = int(target.get("max_samples") or 0)
+	if max_samples > 0:
+		eval_records = eval_records[:max_samples]
+	if not eval_records:
+		raise ValueError(f"No evaluation samples available for {target['label']}: {eval_path}")
+	generation_max_new_tokens = int(target.get("generation_max_new_tokens") or config.generation_max_new_tokens)
+
+	device = get_model_device(model)
+	metric_mode = str(target["metric_mode"])
+	label = str(target["label"])
+	assistant_prefix = resolve_generation_assistant_prefix(metric_mode)
+	start_time = time.time()
+	generation_rows: List[Dict[str, Any]] = []
+	for sample in eval_records:
+		human_prompt = ""
+		reference = get_reference_answer(sample.get("conversations", []))
+		generated_answer = ""
+		error: Optional[str] = None
+		try:
+			source, human_prompt, reference = prepare_generation_source(sample, assistant_prefix=assistant_prefix)
+			inputs = prepare_generation_inputs(processor, source, device, assistant_prefix=assistant_prefix)
+			with torch.inference_mode():
+				generated_ids = model.generate(
+					**inputs,
+					max_new_tokens=generation_max_new_tokens,
+					do_sample=False,
+					synced_gpus=False,
+				)
+			prompt_len = inputs["input_ids"].shape[-1]
+			generated_answer = processor.tokenizer.decode(
+				generated_ids[0, prompt_len:],
+				skip_special_tokens=True,
+			).strip()
+			generated_answer = format_generation_text_for_metrics(generated_answer, assistant_prefix)
+		except Exception as exc:
+			error = str(exc)
+			human_prompt = get_last_human_prompt(sample.get("conversations", []))
+
+		prediction_points = extract_eval_trajectory_points(generated_answer, config.waypoint_count)
+		reference_points = extract_eval_trajectory_points(reference, config.waypoint_count)
+		ade = average_displacement_error(prediction_points, reference_points)
+		fde = final_displacement_error(prediction_points, reference_points)
+		parsed_prediction = parse_planning_output(generated_answer)
+		parsed_reference = parse_planning_output(reference)
+
+		row = {
+			"id": sample.get("id"),
+			"global_step": global_step,
+			"run_name": run_name,
+			"evaluation_label": label,
+			"evaluation_mode": metric_mode,
+			"human_prompt": human_prompt,
+			"reference_answer": reference,
+			"generated_answer": generated_answer,
+			"image": sample.get("image"),
+			"video": sample.get("video"),
+			"prediction_waypoint_count": len(prediction_points),
+			"reference_waypoint_count": len(reference_points),
+			"prediction_format_valid": bool(parsed_prediction.get("is_valid")) if metric_mode == "planning" else len(prediction_points) == config.waypoint_count,
+			"reference_format_valid": bool(parsed_reference.get("is_valid")) if metric_mode == "planning" else len(reference_points) == config.waypoint_count,
+			"ade": float(ade) if ade is not None else None,
+			"fde": float(fde) if fde is not None else None,
+		}
+		if metric_mode == "planning":
+			row["prediction_coc"] = str(parsed_prediction.get("coc", ""))
+			row["reference_coc"] = str(parsed_reference.get("coc", ""))
+		if error is not None:
+			row["error"] = error
+		generation_rows.append(row)
+
+	metrics = evaluate_generation_metrics(
+		generation_rows=generation_rows,
+		metric_mode=metric_mode,
+		expected_waypoint_count=config.waypoint_count,
+	)
+	elapsed_seconds = time.time() - start_time
+	metrics.update(
+		{
+			"run_name": run_name,
+			"evaluation_label": label,
+			"evaluation_mode": metric_mode,
+			"global_step": global_step,
+			"eval_jsonl_path": str(eval_path),
+			"generated_examples": len(generation_rows),
+			"generation_runtime_seconds": round(elapsed_seconds, 6),
+			"generation_seconds_per_sample": round(elapsed_seconds / len(generation_rows), 6) if generation_rows else 0.0,
+		}
+	)
+	return format_numeric_metrics(metrics), generation_rows
+
+
+def persist_generation_eval_result(
+	output_dir: Path,
+	label: str,
+	global_step: int,
+	metrics: Dict[str, Any],
+	generation_rows: List[Dict[str, Any]],
+) -> Tuple[Path, Path]:
+	evaluation_dir = output_dir / "evaluation"
+	step_dir = evaluation_dir / f"step_{global_step}"
+	metrics_path = step_dir / f"{label}_metrics.json"
+	generations_path = step_dir / f"{label}_generations.jsonl"
+	payload = dict(metrics)
+	payload["metrics_path"] = str(metrics_path)
+	payload["generations_path"] = str(generations_path)
+	write_json(metrics_path, payload)
+	write_jsonl(generations_path, generation_rows)
+	write_json(evaluation_dir / f"latest_{label}_metrics.json", payload)
+	write_jsonl(evaluation_dir / f"latest_{label}_generations.jsonl", generation_rows)
+	append_jsonl_record(evaluation_dir / "generation_evaluation_metrics.jsonl", payload)
+	return metrics_path, generations_path
+
+
+def log_generation_eval_result_to_wandb(
+	label: str,
+	global_step: int,
+	metrics: Dict[str, Any],
+	generation_rows: List[Dict[str, Any]],
+	limit: int,
+) -> None:
+	run = get_active_wandb_run()
+	if run is None:
+		return
+	prefixed_metrics = {f"generation_eval/{label}/{key}": value for key, value in metrics.items()}
+	log_wandb_metrics(prefixed_metrics, step=global_step)
+	table = build_wandb_prediction_table(label, generation_rows, limit=limit)
+	if table is not None:
+		run.log({f"generation_eval/{label}/predictions": table}, step=global_step)
+
+
+class StepGenerationEvalCallback(TrainerCallback):
+	def __init__(
+		self,
+		trainer,
+		config: TrainConfig,
+		prepared_paths: Dict[str, Path],
+		run_name: str,
+	):
+		self.trainer = trainer
+		self.config = config
+		self.prepared_paths = prepared_paths
+		self.run_name = run_name
+		self.targets = get_generation_eval_targets(config, prepared_paths, online=True)
+		self.last_logged_step = -1
+		self.enabled = bool(self.targets) and is_rank_zero()
+		self.processor = None
+		if self.enabled:
+			self.processor = AutoProcessor.from_pretrained(
+				config.model_path,
+				trust_remote_code=True,
+				padding_side="right",
+				use_fast=False,
+			)
+
+	def on_evaluate(self, args, state, control, model=None, **kwargs):
+		if not self.targets or state.global_step <= 0:
+			return control
+		if state.global_step == self.last_logged_step:
+			return control
+
+		distributed_barrier_if_initialized()
+		if not self.enabled or self.processor is None or not state.is_world_process_zero:
+			distributed_barrier_if_initialized()
+			return control
+
+		model_for_mode = model or kwargs.get("model") or getattr(self.trainer, "model", None)
+		if model_for_mode is None:
+			distributed_barrier_if_initialized()
+			return control
+		eval_model = unwrap_generation_model(model_for_mode)
+		if eval_model is None or not hasattr(eval_model, "generate"):
+			print(f"=== 跳过 step generation eval: global_step={state.global_step}, model.generate 不可用 ===")
+			distributed_barrier_if_initialized()
+			return control
+
+		was_training = bool(getattr(model_for_mode, "training", False))
+		try:
+			print(
+				f"=== 开始 step generation eval: step={state.global_step}, targets={len(self.targets)}, "
+				f"sample_cap={self.config.step_generation_max_samples}, "
+				f"max_new_tokens={self.config.step_generation_max_new_tokens} ==="
+			)
+			model_for_mode.eval()
+			gc.collect()
+			empty_device_cache()
+			for target in self.targets:
+				try:
+					metrics, generation_rows = run_generation_eval_target(
+						model=eval_model,
+						processor=self.processor,
+						config=self.config,
+						run_name=self.run_name,
+						target=target,
+						global_step=state.global_step,
+					)
+					metrics_path, generations_path = persist_generation_eval_result(
+						output_dir=Path(args.output_dir),
+						label=str(target["label"]),
+						global_step=state.global_step,
+						metrics=metrics,
+						generation_rows=generation_rows,
+					)
+					metrics["metrics_path"] = str(metrics_path)
+					metrics["generations_path"] = str(generations_path)
+					log_generation_eval_result_to_wandb(
+						label=str(target["label"]),
+						global_step=state.global_step,
+						metrics=metrics,
+						generation_rows=generation_rows,
+						limit=self.config.wandb_prediction_table_rows,
+					)
+					print(
+						f"=== step generation eval 完成: step={state.global_step}, label={target['label']}, "
+						f"samples={metrics.get('generated_examples')}, ade={metrics.get('trajectory_ade')}, "
+						f"fde={metrics.get('trajectory_fde')} ==="
+					)
+				except Exception as exc:
+					print(
+						f"=== step generation eval 失败: step={state.global_step}, "
+						f"label={target['label']}, error={exc} ==="
+					)
+		finally:
+			gc.collect()
+			empty_device_cache()
+			if was_training:
+				model_for_mode.train()
+			distributed_barrier_if_initialized()
+
+		self.last_logged_step = state.global_step
+		return control
+
+
+def patch_step_generation_eval_callback(
+	config: TrainConfig,
+	prepared_paths: Dict[str, Path],
+	run_name: str,
+) -> None:
+	from swift.trainers.mixin import SwiftMixin
+
+	SwiftMixin._qwen_step_generation_eval_state = {
+		"config": config,
+		"prepared_paths": prepared_paths,
+		"run_name": run_name,
+	}
+	if hasattr(SwiftMixin, "_qwen_local_original_add_callbacks"):
+		return
+
+	SwiftMixin._qwen_local_original_add_callbacks = SwiftMixin._add_callbacks
+
+	def _add_callbacks(self):
+		SwiftMixin._qwen_local_original_add_callbacks(self)
+		state = getattr(SwiftMixin, "_qwen_step_generation_eval_state", None)
+		if not state:
+			return
+		if any(isinstance(callback, StepGenerationEvalCallback) for callback in self.callback_handler.callbacks):
+			return
+		self.add_callback(
+			StepGenerationEvalCallback(
+				trainer=self,
+				config=state["config"],
+				prepared_paths=state["prepared_paths"],
+				run_name=state["run_name"],
+			)
+		)
+
+	SwiftMixin._add_callbacks = _add_callbacks
+
+
+def export_trajectory_evaluations(
+	config: TrainConfig,
+	run_name: str,
+	prepared_paths: Dict[str, Path],
+	summary_row: Optional[Dict[str, Any]],
+) -> None:
+	if not is_rank_zero():
+		return
+
+	targets = [
+		target for target in get_generation_eval_targets(config, prepared_paths, online=False) if Path(target["path"]).exists()
+	]
+	if not targets:
+		return
+
+	checkpoint_path = load_generation_checkpoint(summary_row, Path(config.output_dir))
+	if checkpoint_path is None:
+		print("=== 跳过轨迹评测导出：未找到可用 checkpoint ===")
+		return
+
+	gc.collect()
+	empty_device_cache()
+	device = get_generation_device()
+	processor = AutoProcessor.from_pretrained(
+		config.model_path,
+		trust_remote_code=True,
+		padding_side="right",
+		use_fast=False,
+	)
+	model = load_generation_model_for_export(config, checkpoint_path)
+	model.to(device)
+	model.eval()
+
+	evaluation_dir = Path(config.output_dir) / "evaluation"
+	for target in targets:
+		metrics, generation_rows = run_generation_eval_target(
+			model=model,
+			processor=processor,
+			config=config,
+			run_name=run_name,
+			target=target,
+			global_step=0,
+		)
+		metrics["checkpoint_path"] = str(checkpoint_path)
+		label = str(target["label"])
+		metrics_path = evaluation_dir / f"{label}_trajectory_metrics.json"
+		generations_path = evaluation_dir / f"{label}_trajectory_generations.jsonl"
+		write_json(metrics_path, metrics)
+		write_jsonl(generations_path, generation_rows)
+		print(
+			f"=== 轨迹评测结果已导出: label={label}, metrics={metrics_path}, generations={generations_path} ==="
+		)
+
+	del model
+	gc.collect()
+	empty_device_cache()
 
 
 def export_evaluation_results(config: TrainConfig, run_name: str) -> None:
@@ -471,9 +1168,10 @@ def export_evaluation_results(config: TrainConfig, run_name: str) -> None:
 	prepared_paths = get_output_paths(config)
 	try:
 		export_generation_results(config, run_name, prepared_paths, summary_row, evaluation_rows)
+		export_trajectory_evaluations(config, run_name, prepared_paths, summary_row)
 	except Exception as exc:
 		training_summary["generation_export_error"] = str(exc)
-		print(f"=== 生成式评估导出失败，已跳过: {exc} ===")
+		print(f"=== 评测导出失败，已跳过: {exc} ===")
 	if evaluation_rows:
 		write_jsonl(evaluation_dir / "evaluation_metrics.jsonl", evaluation_rows)
 		write_json(evaluation_dir / "latest_evaluation_metrics.json", evaluation_rows[-1])
@@ -530,6 +1228,49 @@ def load_previous_training_args(output_dir: Path) -> Dict[str, Any]:
 	if not isinstance(payload, dict):
 		return {}
 	return payload
+
+
+def sync_resume_trainer_state(config: TrainConfig) -> None:
+	if not config.resume_from_checkpoint:
+		return
+
+	trainer_state_path = Path(config.resume_from_checkpoint) / "trainer_state.json"
+	if not trainer_state_path.is_file():
+		return
+
+	try:
+		with trainer_state_path.open("r", encoding="utf-8") as handle:
+			payload = json.load(handle)
+	except (OSError, json.JSONDecodeError):
+		return
+
+	if not isinstance(payload, dict):
+		return
+
+	target_values = {
+		"logging_steps": int(config.logging_steps),
+		"eval_steps": int(config.eval_steps),
+		"save_steps": int(config.save_steps),
+	}
+	if config.max_steps > 0:
+		target_values["max_steps"] = int(config.max_steps)
+	changed_keys: List[str] = []
+	for key, value in target_values.items():
+		current_value = payload.get(key)
+		if current_value == value:
+			continue
+		payload[key] = value
+		changed_keys.append(f"{key}={current_value}->{value}")
+
+	if not changed_keys:
+		return
+
+	write_json(trainer_state_path, payload)
+	if is_rank_zero():
+		print(
+			f"=== 已同步恢复状态: checkpoint={config.resume_from_checkpoint}, "
+			f"changes={', '.join(changed_keys)} ==="
+		)
 
 
 def read_text_if_exists(path: Path) -> str:
@@ -596,10 +1337,6 @@ def detect_wandb_run_dir(wandb_root: Path, output_dir: Path, run_name: str) -> O
 	for run_dir in iter_wandb_run_dirs(wandb_root):
 		if wandb_run_matches(run_dir, output_dir, run_name):
 			return run_dir
-
-	candidates = iter_wandb_run_dirs(wandb_root)
-	if candidates:
-		return candidates[0]
 	return None
 
 
@@ -609,6 +1346,7 @@ def resolve_resume_from_checkpoint(config: TrainConfig) -> None:
 		if not resolved_checkpoint.exists():
 			raise FileNotFoundError(f"Resume checkpoint does not exist: {resolved_checkpoint}")
 		config.resume_from_checkpoint = str(resolved_checkpoint)
+		sync_resume_trainer_state(config)
 		return
 
 	if not config.auto_resume:
@@ -617,9 +1355,13 @@ def resolve_resume_from_checkpoint(config: TrainConfig) -> None:
 	latest_checkpoint = find_latest_checkpoint(Path(config.output_dir))
 	if latest_checkpoint is not None:
 		config.resume_from_checkpoint = str(latest_checkpoint.resolve())
+		sync_resume_trainer_state(config)
 
 
 def configure_wandb(config: TrainConfig) -> str:
+	normalize_optional_env_var("WANDB_RUN_ID")
+	normalize_optional_env_var("WANDB_RESUME")
+	normalize_optional_env_var("WANDB_NAME")
 	previous_args = load_previous_training_args(Path(config.output_dir))
 	run_name = (
 		os.environ.get("WANDB_NAME")
@@ -647,6 +1389,149 @@ def configure_wandb(config: TrainConfig) -> str:
 			os.environ["WANDB_RUN_ID"] = wandb_run_id
 			os.environ["WANDB_RESUME"] = os.environ.get("WANDB_RESUME") or config.wandb_resume or "must"
 	return run_name
+
+
+def load_checkpoint_global_step(checkpoint_path: Optional[str]) -> int:
+	if not checkpoint_path:
+		return 0
+	checkpoint = Path(checkpoint_path)
+	trainer_state_path = checkpoint / "trainer_state.json"
+	if trainer_state_path.is_file():
+		try:
+			with trainer_state_path.open("r", encoding="utf-8") as handle:
+				payload = json.load(handle)
+		except (OSError, json.JSONDecodeError):
+			payload = None
+		if isinstance(payload, dict):
+			global_step = payload.get("global_step")
+			if isinstance(global_step, (int, float)):
+				return int(global_step)
+	return max(0, parse_checkpoint_step(checkpoint))
+
+
+def get_traj_warmup_marker_path(output_dir: str) -> Path:
+	return Path(output_dir) / "phase_markers" / "traj_warmup_completed.json"
+
+
+def should_run_training_phase(config: TrainConfig) -> bool:
+	if config.max_steps <= 0:
+		return True
+	return load_checkpoint_global_step(config.resume_from_checkpoint) < config.max_steps
+
+
+def finalize_wandb_phase() -> None:
+	run = get_active_wandb_run()
+	if run is None:
+		return
+	run_id = getattr(run, "id", None)
+	if run_id:
+		os.environ["WANDB_RUN_ID"] = str(run_id)
+		os.environ["WANDB_RESUME"] = os.environ.get("WANDB_RESUME") or "must"
+	try:
+		run.finish()
+	except Exception:
+		return
+
+
+def run_training_phase(
+	sft_main,
+	config: TrainConfig,
+	prepared_paths: Dict[str, Path],
+	run_name: str,
+	train_dataset_path: Optional[Path] = None,
+	val_dataset_path: Optional[Path] = None,
+) -> None:
+	patch_step_generation_eval_callback(config, prepared_paths, run_name)
+	swift_args = build_swift_args(
+		config,
+		prepared_paths,
+		run_name,
+		train_dataset_path=train_dataset_path,
+		val_dataset_path=val_dataset_path,
+	)
+	sft_main(swift_args)
+
+
+def maybe_run_traj_warmup_phase(
+	sft_main,
+	config: TrainConfig,
+	prepared_paths: Dict[str, Path],
+	run_name: str,
+) -> TrainConfig:
+	if config.train_traj_first_steps <= 0:
+		return config
+
+	marker_path = get_traj_warmup_marker_path(config.output_dir)
+	if marker_path.is_file():
+		next_config = copy.deepcopy(config)
+		latest_checkpoint = find_latest_checkpoint(Path(config.output_dir))
+		if latest_checkpoint is not None:
+			next_config.resume_from_checkpoint = str(latest_checkpoint.resolve())
+			sync_resume_trainer_state(next_config)
+		if is_rank_zero():
+			print(f"=== 检测到已完成的 traj warmup，直接进入 mixed training: marker={marker_path} ===")
+		return next_config
+
+	traj_train_path = prepared_paths.get("traj_mix_component_swift_train_path")
+	if traj_train_path is None or not traj_train_path.exists():
+		raise ValueError(
+			"train_traj_first_steps > 0 requires a prepared trajectory mix component train split. "
+			"Please provide MIX_TRAJ_SOURCE_PATH with mixing enabled."
+		)
+
+	traj_eval_path = prepared_paths.get("trajectory_eval_swift_path") or prepared_paths["swift_eval_path"]
+	start_step = load_checkpoint_global_step(config.resume_from_checkpoint)
+	warmup_target_step = start_step + int(config.train_traj_first_steps)
+	if config.max_steps > 0:
+		warmup_target_step = min(warmup_target_step, config.max_steps)
+	if warmup_target_step <= start_step:
+		if is_rank_zero():
+			print(
+				f"=== 跳过 traj warmup: start_step={start_step}, "
+				f"target_step={warmup_target_step}, train_traj_first_steps={config.train_traj_first_steps} ==="
+			)
+		return config
+
+	warmup_config = copy.deepcopy(config)
+	warmup_config.max_steps = warmup_target_step
+	warmup_config.save_steps = warmup_target_step
+	if is_rank_zero():
+		print(
+			f"=== 开始 traj warmup: resume={warmup_config.resume_from_checkpoint}, "
+			f"start_step={start_step}, target_step={warmup_target_step}, train_dataset={traj_train_path} ==="
+		)
+	run_training_phase(
+		sft_main=sft_main,
+		config=warmup_config,
+		prepared_paths=prepared_paths,
+		run_name=run_name,
+		train_dataset_path=traj_train_path,
+		val_dataset_path=traj_eval_path,
+	)
+	distributed_barrier_if_initialized()
+	gc.collect()
+	empty_device_cache()
+	finalize_wandb_phase()
+
+	latest_checkpoint = find_latest_checkpoint(Path(config.output_dir))
+	if latest_checkpoint is None:
+		raise FileNotFoundError(f"No checkpoint found after traj warmup under {config.output_dir}")
+	write_json(
+		marker_path,
+		{
+			"resume_from_checkpoint": str(config.resume_from_checkpoint or ""),
+			"start_step": start_step,
+			"target_step": warmup_target_step,
+			"latest_checkpoint": str(latest_checkpoint.resolve()),
+		},
+	)
+
+	next_config = copy.deepcopy(config)
+	next_config.resume_from_checkpoint = str(latest_checkpoint.resolve())
+	sync_resume_trainer_state(next_config)
+	if is_rank_zero():
+		print(f"=== traj warmup 完成，mixed training 将从 {next_config.resume_from_checkpoint} 继续 ===")
+	return next_config
 
 
 def patch_conv3d() -> None:
@@ -811,14 +1696,57 @@ def get_output_paths(config: TrainConfig) -> Dict[str, Path]:
 	eval_split_path = prepared_dir / f"{dataset_name}.eval.jsonl"
 	swift_train_path = prepared_dir / f"{dataset_name}.swift.train.jsonl"
 	swift_eval_path = prepared_dir / f"{dataset_name}.swift.eval.jsonl"
+	split_manifest_path = prepared_dir / f"{dataset_name}.split_manifest.json"
+	component_train_split_path = train_split_path
+	component_split_manifest_path = split_manifest_path
+	vqa_mix_component_path: Optional[Path] = None
+	traj_mix_component_path: Optional[Path] = None
+	traj_mix_component_swift_train_path: Optional[Path] = None
+	mix_manifest_path: Optional[Path] = None
 	fsdp_config_path = prepared_dir / "swift_fsdp_config.json"
+	mix_source_path = config.mix_traj_source_path or config.trajectory_eval_source_path
+	if config.task_name == "vqa" and config.mixing_ratio and mix_source_path:
+		component_train_split_path = prepared_dir / f"{dataset_name}.vqa_component.train.jsonl"
+		train_split_path = prepared_dir / f"{dataset_name}.mixed.train.jsonl"
+		swift_train_path = prepared_dir / f"{dataset_name}.mixed.swift.train.jsonl"
+		component_split_manifest_path = prepared_dir / f"{dataset_name}.vqa_component.split_manifest.json"
+		split_manifest_path = prepared_dir / f"{dataset_name}.mixed.split_manifest.json"
+		vqa_mix_component_path = prepared_dir / f"{dataset_name}.mix_vqa_component.train.jsonl"
+		traj_mix_stem = Path(mix_source_path).stem
+		traj_mix_component_path = prepared_dir / f"{traj_mix_stem}.mix_component.train.jsonl"
+		traj_mix_component_swift_train_path = prepared_dir / f"{traj_mix_stem}.mix_component.swift.train.jsonl"
+		mix_manifest_path = prepared_dir / f"{traj_mix_stem}.mix_component.manifest.json"
+	trajectory_eval_path: Optional[Path] = None
+	trajectory_eval_manifest_path: Optional[Path] = None
+	trajectory_eval_swift_path: Optional[Path] = None
+	trajectory_eval_source_stem = ""
+	if config.trajectory_eval_jsonl_path:
+		trajectory_eval_path = Path(config.trajectory_eval_jsonl_path)
+		trajectory_eval_source_stem = trajectory_eval_path.stem
+	elif config.trajectory_eval_source_path:
+		source_path = Path(config.trajectory_eval_source_path)
+		trajectory_eval_source_stem = source_path.stem
+		trajectory_eval_path = prepared_dir / f"{source_path.stem}.interval{config.trajectory_eval_split_interval}.eval.jsonl"
+	if trajectory_eval_path is not None:
+		trajectory_eval_manifest_path = prepared_dir / f"{trajectory_eval_source_stem}.trajectory_eval_manifest.json"
+		trajectory_eval_swift_path = prepared_dir / f"{trajectory_eval_source_stem}.trajectory_eval.swift.eval.jsonl"
 	return {
 		"prepared_dir": prepared_dir,
+		"component_train_split_path": component_train_split_path,
+		"component_split_manifest_path": component_split_manifest_path,
+		"vqa_mix_component_path": vqa_mix_component_path,
 		"train_split_path": train_split_path,
 		"eval_split_path": eval_split_path,
 		"swift_train_path": swift_train_path,
 		"swift_eval_path": swift_eval_path,
+		"split_manifest_path": split_manifest_path,
+		"traj_mix_component_path": traj_mix_component_path,
+		"traj_mix_component_swift_train_path": traj_mix_component_swift_train_path,
+		"mix_manifest_path": mix_manifest_path,
 		"fsdp_config_path": fsdp_config_path,
+		"trajectory_eval_path": trajectory_eval_path,
+		"trajectory_eval_manifest_path": trajectory_eval_manifest_path,
+		"trajectory_eval_swift_path": trajectory_eval_swift_path,
 	}
 
 
@@ -829,19 +1757,6 @@ def resolve_optional_path(path_value: str) -> str:
 	if path.is_absolute():
 		return str(path)
 	return str((Path(__file__).resolve().parent / path).resolve())
-
-
-def split_train_eval_records(records: List[Dict[str, Any]], eval_ratio: float, seed: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-	if len(records) < 2:
-		raise ValueError("At least 2 samples are required to create a train/eval split.")
-
-	shuffled = [copy.deepcopy(record) for record in records]
-	generator = torch.Generator()
-	generator.manual_seed(seed)
-	permutation = torch.randperm(len(shuffled), generator=generator).tolist()
-	shuffled = [shuffled[index] for index in permutation]
-	eval_count = max(1, min(int(len(shuffled) * eval_ratio), len(shuffled) - 1))
-	return shuffled[eval_count:], shuffled[:eval_count]
 
 
 def make_abs_path(base_path: Path, media_path: str) -> str:
@@ -901,16 +1816,35 @@ def build_messages(item: Dict[str, Any], data_root: str) -> List[Dict[str, Any]]
 	return messages
 
 
-def convert_records_to_swift(records: List[Dict[str, Any]], data_root: str, split_name: str) -> List[Dict[str, Any]]:
-	swift_rows: List[Dict[str, Any]] = []
-	for index, item in enumerate(records):
-		row_id = item.get("id") or f"{split_name}_{index}"
-		try:
-			messages = build_messages(item, data_root)
-		except Exception as exc:
-			raise ValueError(f"Failed to convert sample {row_id}: {exc}") from exc
-		swift_rows.append({"id": row_id, "messages": messages})
-	return swift_rows
+def iter_jsonl_records(path: Path):
+	with path.open("r", encoding="utf-8") as handle:
+		for line in handle:
+			if not line.strip():
+				continue
+			yield json.loads(line)
+
+
+def convert_jsonl_to_swift(
+	source_path: Path,
+	output_path: Path,
+	data_root: str,
+	split_name: str,
+	max_records: int = 0,
+) -> int:
+	output_path.parent.mkdir(parents=True, exist_ok=True)
+	count = 0
+	with output_path.open("w", encoding="utf-8") as handle:
+		for index, item in enumerate(iter_jsonl_records(source_path)):
+			row_id = item.get("id") or f"{split_name}_{index}"
+			try:
+				messages = build_messages(item, data_root)
+			except Exception as exc:
+				raise ValueError(f"Failed to convert sample {row_id}: {exc}") from exc
+			handle.write(json.dumps({"id": row_id, "messages": messages}, ensure_ascii=False) + "\n")
+			count += 1
+			if max_records > 0 and count >= max_records:
+				break
+	return count
 
 
 def write_fsdp_config(config: TrainConfig, path: Path) -> None:
@@ -944,31 +1878,139 @@ def prepare_datasets(config: TrainConfig, force: bool = False) -> Dict[str, Path
 		paths["eval_split_path"],
 		paths["swift_train_path"],
 		paths["swift_eval_path"],
+		paths["split_manifest_path"],
 		paths["fsdp_config_path"],
 	]
+	if paths.get("traj_mix_component_path") is not None:
+		required_files.extend(
+			[
+				paths["component_train_split_path"],
+				paths["component_split_manifest_path"],
+				paths["vqa_mix_component_path"],
+				paths["traj_mix_component_path"],
+				paths["traj_mix_component_swift_train_path"],
+				paths["mix_manifest_path"],
+			]
+		)
+	trajectory_eval_path = paths.get("trajectory_eval_path")
+	trajectory_eval_manifest_path = paths.get("trajectory_eval_manifest_path")
+	trajectory_eval_swift_path = paths.get("trajectory_eval_swift_path")
+	if trajectory_eval_path is not None and (config.trajectory_eval_source_path or config.trajectory_eval_jsonl_path):
+		required_files.append(trajectory_eval_path)
+		if trajectory_eval_manifest_path is not None and config.trajectory_eval_source_path:
+			required_files.append(trajectory_eval_manifest_path)
+		if trajectory_eval_swift_path is not None:
+			required_files.append(trajectory_eval_swift_path)
 
 	if not force and all(path.exists() and path.stat().st_size > 0 for path in required_files):
 		return paths
 
-	raw_records = read_jsonl(Path(config.train_jsonl_path))
-	train_records, eval_records = split_train_eval_records(raw_records, config.eval_ratio, config.seed)
-	capped_eval_records = eval_records[: config.max_evaluation_examples]
-
-	write_jsonl(paths["train_split_path"], train_records)
-	write_jsonl(paths["eval_split_path"], eval_records)
-	write_jsonl(paths["swift_train_path"], convert_records_to_swift(train_records, config.data_root, "train"))
-	write_jsonl(paths["swift_eval_path"], convert_records_to_swift(capped_eval_records, config.data_root, "eval"))
+	base_manifest = prepare_supervised_splits(
+		source_path=Path(config.train_jsonl_path),
+		task_name=config.task_name,
+		train_output_path=paths["component_train_split_path"],
+		eval_output_path=paths["eval_split_path"],
+		manifest_path=paths["component_split_manifest_path"],
+		waypoint_count=config.waypoint_count,
+		split_mode=config.split_mode,
+		split_interval=config.split_interval,
+		eval_ratio=config.eval_ratio,
+		seed=config.seed,
+		train_source_path=Path(config.train_split_path) if config.train_split_path else None,
+		eval_source_path=Path(config.eval_split_path) if config.eval_split_path else None,
+	)
+	mix_source_path = config.mix_traj_source_path or config.trajectory_eval_source_path
+	mix_manifest: Optional[Dict[str, Any]] = None
+	manifest = base_manifest
+	if paths.get("traj_mix_component_path") is not None and mix_source_path:
+		mix_manifest = prepare_mixed_vqa_training_set(
+			vqa_train_path=paths["component_train_split_path"],
+			vqa_component_output_path=paths["vqa_mix_component_path"],
+			traj_source_path=Path(mix_source_path),
+			output_path=paths["train_split_path"],
+			traj_component_output_path=paths["traj_mix_component_path"],
+			manifest_path=paths["mix_manifest_path"],
+			waypoint_count=config.waypoint_count,
+			split_interval=config.split_interval,
+			mixing_ratio=config.mixing_ratio,
+			exclude_interval_holdout=not config.mix_traj_source_pre_split,
+		)
+		manifest = {
+			"task_name": config.task_name,
+			"source_path": str(config.train_jsonl_path),
+			"split_mode": config.split_mode,
+			"split_interval": config.split_interval,
+			"seed": config.seed,
+			"waypoint_count": config.waypoint_count,
+			"mixing_ratio": config.mixing_ratio,
+			"mix_traj_source_path": str(mix_source_path),
+			"mix_traj_source_pre_split": config.mix_traj_source_pre_split,
+			"train_records": mix_manifest["mixed_train_records"],
+			"eval_records": base_manifest["eval_records"],
+			"vqa_component": base_manifest,
+			"traj_mix_component": mix_manifest,
+		}
+		write_json(paths["split_manifest_path"], manifest)
+	train_swift_count = convert_jsonl_to_swift(
+		source_path=paths["train_split_path"],
+		output_path=paths["swift_train_path"],
+		data_root=config.data_root,
+		split_name="train",
+	)
+	traj_mix_component_swift_count = 0
+	if paths.get("traj_mix_component_path") is not None and paths.get("traj_mix_component_swift_train_path") is not None:
+		traj_mix_component_swift_count = convert_jsonl_to_swift(
+			source_path=paths["traj_mix_component_path"],
+			output_path=paths["traj_mix_component_swift_train_path"],
+			data_root=config.data_root,
+			split_name="traj_train",
+		)
+	eval_swift_count = convert_jsonl_to_swift(
+		source_path=paths["eval_split_path"],
+		output_path=paths["swift_eval_path"],
+		data_root=config.data_root,
+		split_name="eval",
+		max_records=config.max_evaluation_examples,
+	)
 	write_fsdp_config(config, paths["fsdp_config_path"])
+
+	if config.trajectory_eval_source_path and trajectory_eval_path is not None and trajectory_eval_manifest_path is not None:
+		prepare_trajectory_eval_split(
+			source_path=Path(config.trajectory_eval_source_path),
+			output_path=trajectory_eval_path,
+			manifest_path=trajectory_eval_manifest_path,
+			waypoint_count=config.waypoint_count,
+			split_interval=config.trajectory_eval_split_interval,
+			max_samples=config.trajectory_eval_max_samples,
+		)
+	if trajectory_eval_path is not None and trajectory_eval_swift_path is not None and trajectory_eval_path.exists():
+		convert_jsonl_to_swift(
+			source_path=trajectory_eval_path,
+			output_path=trajectory_eval_swift_path,
+			data_root=config.data_root,
+			split_name="trajectory_eval",
+			max_records=config.trajectory_eval_max_samples,
+		)
 
 	if is_rank_zero():
 		world_size = int(os.environ.get("WORLD_SIZE", "1"))
 		effective_batch_size = (
 			config.per_device_train_batch_size * world_size * config.gradient_accumulation_steps
 		)
+		mix_summary = ""
+		if mix_manifest is not None:
+			mix_summary = (
+				f", mixing_ratio={config.mixing_ratio}, mixed_vqa={mix_manifest['selected_vqa_records']}, "
+				f"mixed_traj={mix_manifest['selected_traj_records']}"
+			)
 		print(
-			f"=== 数据集切分完成: train={len(train_records)}, eval={len(eval_records)}, "
-			f"swift_eval={len(capped_eval_records)}, eval_ratio={config.eval_ratio:.2f} ==="
+			f"=== 数据集切分完成: train={manifest['train_records']}, eval={manifest['eval_records']}, "
+			f"swift_train={train_swift_count}, swift_eval={eval_swift_count}, split_mode={config.split_mode}{mix_summary} ==="
 		)
+		if traj_mix_component_swift_count > 0:
+			print(f"=== Traj warmup 训练集已准备: swift_train={traj_mix_component_swift_count} ===")
+		if trajectory_eval_path is not None and trajectory_eval_path.exists():
+			print(f"=== 轨迹评测集已准备: {trajectory_eval_path} ===")
 		print(
 			f"=== Effective batch size: {config.per_device_train_batch_size} x {world_size} x "
 			f"{config.gradient_accumulation_steps} = {effective_batch_size} ==="
@@ -979,27 +2021,48 @@ def prepare_datasets(config: TrainConfig, force: bool = False) -> Dict[str, Path
 
 def ensure_prepared(config: TrainConfig, force_prepare: bool = False, skip_prepare: bool = False) -> Dict[str, Path]:
 	paths = get_output_paths(config)
+	wait_paths = [paths["swift_train_path"], paths["swift_eval_path"], paths["fsdp_config_path"], paths["split_manifest_path"]]
+	traj_mix_component_swift_train_path = paths.get("traj_mix_component_swift_train_path")
+	if traj_mix_component_swift_train_path is not None:
+		wait_paths.append(traj_mix_component_swift_train_path)
+	trajectory_eval_path = paths.get("trajectory_eval_path")
+	if trajectory_eval_path is not None and (config.trajectory_eval_source_path or config.trajectory_eval_jsonl_path):
+		wait_paths.append(trajectory_eval_path)
+		trajectory_eval_manifest_path = paths.get("trajectory_eval_manifest_path")
+		if trajectory_eval_manifest_path is not None and config.trajectory_eval_source_path:
+			wait_paths.append(trajectory_eval_manifest_path)
+		trajectory_eval_swift_path = paths.get("trajectory_eval_swift_path")
+		if trajectory_eval_swift_path is not None:
+			wait_paths.append(trajectory_eval_swift_path)
 	if skip_prepare:
-		for path in [paths["swift_train_path"], paths["swift_eval_path"], paths["fsdp_config_path"]]:
+		for path in wait_paths:
 			wait_for_file(path)
 		return paths
 
 	if is_rank_zero():
 		prepare_datasets(config, force=force_prepare)
 	else:
-		for path in [paths["swift_train_path"], paths["swift_eval_path"], paths["fsdp_config_path"]]:
+		for path in wait_paths:
 			wait_for_file(path)
 	return paths
 
 
-def build_swift_args(config: TrainConfig, prepared_paths: Dict[str, Path], run_name: str) -> List[str]:
+def build_swift_args(
+	config: TrainConfig,
+	prepared_paths: Dict[str, Path],
+	run_name: str,
+	train_dataset_path: Optional[Path] = None,
+	val_dataset_path: Optional[Path] = None,
+) -> List[str]:
 	logging_dir = config.logging_dir or str(Path(config.output_dir) / "logs")
+	train_dataset = train_dataset_path or prepared_paths["swift_train_path"]
+	val_dataset = val_dataset_path or prepared_paths["swift_eval_path"]
 	args = [
 		"--model", config.model_path,
 		"--model_type", "qwen2_5_vl",
 		"--template", "qwen2_5_vl",
-		"--dataset", str(prepared_paths["swift_train_path"]),
-		"--val_dataset", str(prepared_paths["swift_eval_path"]),
+		"--dataset", str(train_dataset),
+		"--val_dataset", str(val_dataset),
 		"--split_dataset_ratio", "0",
 		"--dataset_num_proc", str(config.dataset_num_proc),
 		"--tuner_type", config.tuner_type,
@@ -1049,6 +2112,49 @@ def build_swift_args(config: TrainConfig, prepared_paths: Dict[str, Path], run_n
 
 def load_config_from_env() -> TrainConfig:
 	config = TrainConfig()
+	if os.environ.get("TASK_NAME"):
+		config.task_name = os.environ["TASK_NAME"].strip().lower()
+	if os.environ.get("WAYPOINT_COUNT"):
+		config.waypoint_count = int(os.environ["WAYPOINT_COUNT"])
+	if os.environ.get("SPLIT_MODE"):
+		config.split_mode = os.environ["SPLIT_MODE"].strip().lower()
+	if os.environ.get("SPLIT_INTERVAL"):
+		config.split_interval = int(os.environ["SPLIT_INTERVAL"])
+	if os.environ.get("TRAIN_SPLIT_PATH"):
+		config.train_split_path = resolve_optional_path(os.environ["TRAIN_SPLIT_PATH"].strip())
+	if os.environ.get("EVAL_SPLIT_PATH"):
+		config.eval_split_path = resolve_optional_path(os.environ["EVAL_SPLIT_PATH"].strip())
+	if os.environ.get("MIXING_RATIO"):
+		config.mixing_ratio = os.environ["MIXING_RATIO"].strip()
+	if os.environ.get("MIX_TRAJ_SOURCE_PATH"):
+		config.mix_traj_source_path = resolve_optional_path(os.environ["MIX_TRAJ_SOURCE_PATH"].strip())
+	config.mix_traj_source_pre_split = parse_bool_env("MIX_TRAJ_SOURCE_PRE_SPLIT", config.mix_traj_source_pre_split)
+	if os.environ.get("TRAJECTORY_EVAL_SOURCE_PATH"):
+		config.trajectory_eval_source_path = resolve_optional_path(os.environ["TRAJECTORY_EVAL_SOURCE_PATH"].strip())
+	if os.environ.get("TRAJECTORY_EVAL_JSONL_PATH"):
+		config.trajectory_eval_jsonl_path = resolve_optional_path(os.environ["TRAJECTORY_EVAL_JSONL_PATH"].strip())
+	if os.environ.get("TRAJECTORY_EVAL_SPLIT_INTERVAL"):
+		config.trajectory_eval_split_interval = int(os.environ["TRAJECTORY_EVAL_SPLIT_INTERVAL"])
+	if os.environ.get("TRAJECTORY_EVAL_MAX_SAMPLES"):
+		config.trajectory_eval_max_samples = int(os.environ["TRAJECTORY_EVAL_MAX_SAMPLES"])
+	if os.environ.get("TRAIN_TRAJ_FIRST_STEPS"):
+		config.train_traj_first_steps = int(os.environ["TRAIN_TRAJ_FIRST_STEPS"])
+
+	if config.task_name == "coc":
+		config.train_jsonl_path = DEFAULT_COC_JSONL_PATH
+		config.dataset_name = "navsim_coc_8pt"
+	elif config.task_name in {"traj", "trajectory"}:
+		config.dataset_name = "navsim_traj_8pt"
+	else:
+		config.dataset_name = "recogdrive_vqa"
+		if not config.trajectory_eval_source_path and not config.trajectory_eval_jsonl_path:
+			config.trajectory_eval_jsonl_path = DEFAULT_TRAJECTORY_EVAL_JSONL_PATH
+		if config.mixing_ratio and not config.mix_traj_source_path:
+			config.mix_traj_source_path = DEFAULT_TRAJECTORY_MIX_TRAIN_PATH
+			config.mix_traj_source_pre_split = True
+
+	if config.mixing_ratio and config.task_name != "vqa":
+		raise ValueError("mixing_ratio is currently only supported for task_name=vqa")
 
 	if os.environ.get("MODEL_PATH"):
 		config.model_path = os.environ["MODEL_PATH"]
@@ -1134,6 +2240,12 @@ def load_config_from_env() -> TrainConfig:
 		config.max_generation_evaluation_examples = int(os.environ["MAX_GENERATION_EVALUATION_EXAMPLES"])
 	if os.environ.get("GENERATION_MAX_NEW_TOKENS"):
 		config.generation_max_new_tokens = int(os.environ["GENERATION_MAX_NEW_TOKENS"])
+	if os.environ.get("STEP_GENERATION_MAX_SAMPLES"):
+		config.step_generation_max_samples = int(os.environ["STEP_GENERATION_MAX_SAMPLES"])
+	if os.environ.get("STEP_GENERATION_MAX_NEW_TOKENS"):
+		config.step_generation_max_new_tokens = int(os.environ["STEP_GENERATION_MAX_NEW_TOKENS"])
+	if os.environ.get("WANDB_PREDICTION_TABLE_ROWS"):
+		config.wandb_prediction_table_rows = int(os.environ["WANDB_PREDICTION_TABLE_ROWS"])
 	if os.environ.get("DATASET_NUM_PROC"):
 		config.dataset_num_proc = int(os.environ["DATASET_NUM_PROC"])
 	config.gradient_checkpointing = parse_bool_env("GRADIENT_CHECKPOINTING", config.gradient_checkpointing)
@@ -1148,10 +2260,25 @@ def load_config_from_env() -> TrainConfig:
 		if resume_from_checkpoint and resume_from_checkpoint.lower() != "auto":
 			config.resume_from_checkpoint = resolve_optional_path(resume_from_checkpoint)
 	config.auto_resume = parse_bool_env("AUTO_RESUME", config.auto_resume)
-	if os.environ.get("WANDB_RUN_ID"):
-		config.wandb_run_id = os.environ["WANDB_RUN_ID"].strip() or None
-	if os.environ.get("WANDB_RESUME"):
-		config.wandb_resume = os.environ["WANDB_RESUME"].strip() or None
+	wandb_run_id = normalize_optional_env_var("WANDB_RUN_ID")
+	if wandb_run_id:
+		config.wandb_run_id = wandb_run_id
+	wandb_resume = normalize_optional_env_var("WANDB_RESUME")
+	if wandb_resume:
+		config.wandb_resume = wandb_resume
+
+	if config.train_jsonl_path:
+		config.train_jsonl_path = resolve_optional_path(config.train_jsonl_path)
+	if config.train_split_path and not Path(config.train_split_path).exists():
+		raise FileNotFoundError(f"Train split path does not exist: {config.train_split_path}")
+	if config.eval_split_path and not Path(config.eval_split_path).exists():
+		raise FileNotFoundError(f"Eval split path does not exist: {config.eval_split_path}")
+	if config.mix_traj_source_path and not Path(config.mix_traj_source_path).exists():
+		raise FileNotFoundError(f"Mix trajectory source does not exist: {config.mix_traj_source_path}")
+	if config.trajectory_eval_jsonl_path and not Path(config.trajectory_eval_jsonl_path).exists():
+		raise FileNotFoundError(f"Trajectory eval JSONL does not exist: {config.trajectory_eval_jsonl_path}")
+	if config.trajectory_eval_source_path and not Path(config.trajectory_eval_source_path).exists():
+		raise FileNotFoundError(f"Trajectory eval source does not exist: {config.trajectory_eval_source_path}")
 
 	return config
 
@@ -1187,11 +2314,19 @@ def main() -> None:
 		return
 
 	apply_runtime_patches()
-	swift_args = build_swift_args(config, prepared_paths, run_name)
+	final_config = config
 	try:
-		sft_main(swift_args)
+		final_config = maybe_run_traj_warmup_phase(sft_main, config, prepared_paths, run_name)
+		run_name = configure_wandb(final_config)
+		if should_run_training_phase(final_config):
+			run_training_phase(sft_main, final_config, prepared_paths, run_name)
+		elif is_rank_zero():
+			print(
+				f"=== 跳过 mixed training: resume_step={load_checkpoint_global_step(final_config.resume_from_checkpoint)}, "
+				f"max_steps={final_config.max_steps} ==="
+			)
 	finally:
-		export_evaluation_results(config, run_name)
+		export_evaluation_results(final_config, run_name)
 
 
 if __name__ == "__main__":
