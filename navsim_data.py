@@ -13,6 +13,18 @@ PLANNING_OUTPUT_PATTERN = re.compile(
 TRAJECTORY_LINE_PATTERN = re.compile(r"trajectory\s*:\s*([^\n]+)", re.IGNORECASE)
 WAYPOINT_PROMPT_PATTERN = re.compile(r"\b\d+\s+new\s+waypoints\b", re.IGNORECASE)
 FLOAT_PATTERN = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+TRAJECTORY_OUTPUT_PREFIX = "trajectory:"
+TRAJECTORY_PROMPT_MARKER = "Respond with exactly one line."
+COC_PROMPT_MARKER = "Respond with exactly two lines."
+PREPARE_PROGRESS_INTERVAL = 10000
+
+
+def log_prepare_progress(label: str, **metrics: Any) -> None:
+    metric_text = ", ".join(f"{key}={value}" for key, value in metrics.items())
+    if metric_text:
+        print(f"=== {label}: {metric_text} ===")
+    else:
+        print(f"=== {label} ===")
 
 
 def write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -143,6 +155,46 @@ def normalize_prompt_waypoint_count(prompt: str, waypoint_count: int) -> str:
     return prompt
 
 
+def append_instruction_block(prompt: str, lines: List[str], marker: str) -> str:
+    normalized_prompt = str(prompt or "").rstrip()
+    if marker.lower() in normalized_prompt.lower():
+        return normalized_prompt
+
+    instruction_block = "\n".join(lines)
+    if not normalized_prompt:
+        return instruction_block
+    return f"{normalized_prompt}\n{instruction_block}"
+
+
+def ensure_traj_output_instruction(prompt: str, waypoint_count: int) -> str:
+    return append_instruction_block(
+        prompt,
+        [
+            TRAJECTORY_PROMPT_MARKER,
+            "Start the line with trajectory:[ and end it with ].",
+            f"Write exactly {waypoint_count} waypoint pairs inside the brackets.",
+            "Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).",
+            "Do not output any extra words.",
+        ],
+        TRAJECTORY_PROMPT_MARKER,
+    )
+
+
+def ensure_coc_output_instruction(prompt: str, waypoint_count: int) -> str:
+    return append_instruction_block(
+        prompt,
+        [
+            COC_PROMPT_MARKER,
+            "Line 1 must be coc:<one short sentence>.",
+            "Line 2 must start with trajectory:[ and end with ].",
+            f"Write exactly {waypoint_count} waypoint pairs on line 2.",
+            "Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).",
+            "Do not output any extra words.",
+        ],
+        COC_PROMPT_MARKER,
+    )
+
+
 def normalize_coc_text(text: str) -> str:
     normalized = re.sub(r"\s+", " ", str(text or "").strip())
     if normalized and normalized[-1] not in ".!?":
@@ -173,18 +225,15 @@ def extract_trajectory_points(text: str) -> List[Tuple[float, float]]:
 
 
 def format_float(value: float) -> str:
-    formatted = f"{value:.4f}".rstrip("0").rstrip(".")
-    if formatted in {"-0", "-0.0", ""}:
-        return "0"
-    return formatted
+    rounded = 0.0 if abs(float(value)) < 0.005 else float(value)
+    return f"{rounded:+.2f}"
 
 
 def format_trajectory_points(points: List[Tuple[float, float]]) -> str:
     tokens: List[str] = []
     for x_value, y_value in points:
-        tokens.append(format_float(x_value))
-        tokens.append(format_float(y_value))
-    return ",".join(tokens)
+        tokens.append(f"({format_float(x_value)},{format_float(y_value)})")
+    return f"[{','.join(tokens)}]"
 
 
 def iter_single_turn_records(record: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
@@ -240,7 +289,10 @@ def normalize_coc_record(record: Dict[str, Any], waypoint_count: int) -> List[Di
         return []
 
     human_turn, assistant_turn = row["conversations"]
-    human_turn["value"] = normalize_prompt_waypoint_count(human_turn.get("value", ""), waypoint_count)
+    human_turn["value"] = ensure_coc_output_instruction(
+        normalize_prompt_waypoint_count(human_turn.get("value", ""), waypoint_count),
+        waypoint_count,
+    )
 
     match = PLANNING_OUTPUT_PATTERN.search(str(assistant_turn.get("value", "")).strip())
     if match is None:
@@ -251,7 +303,7 @@ def normalize_coc_record(record: Dict[str, Any], waypoint_count: int) -> List[Di
     if len(points) != waypoint_count:
         return []
 
-    assistant_turn["value"] = f"coc:{coc_text}\ntrajectory:{format_trajectory_points(points)}"
+    assistant_turn["value"] = f"coc:{coc_text}\n{TRAJECTORY_OUTPUT_PREFIX}{format_trajectory_points(points)}"
     return [row]
 
 
@@ -266,12 +318,15 @@ def normalize_traj_record(record: Dict[str, Any], waypoint_count: int) -> List[D
         return []
 
     human_turn, assistant_turn = row["conversations"]
-    human_turn["value"] = normalize_prompt_waypoint_count(human_turn.get("value", ""), waypoint_count)
+    human_turn["value"] = ensure_traj_output_instruction(
+        normalize_prompt_waypoint_count(human_turn.get("value", ""), waypoint_count),
+        waypoint_count,
+    )
 
     points = extract_trajectory_points(str(assistant_turn.get("value", "")))[:waypoint_count]
     if len(points) != waypoint_count:
         return []
-    assistant_turn["value"] = f"trajectory:{format_trajectory_points(points)}"
+    assistant_turn["value"] = f"{TRAJECTORY_OUTPUT_PREFIX}{format_trajectory_points(points)}"
     return [row]
 
 
@@ -308,6 +363,13 @@ def normalize_records_to_jsonl(
     stats = _empty_stats(source_path, task_name, "explicit")
     reason_counter: Counter[str] = Counter()
 
+    log_prepare_progress(
+        "开始规范化 JSONL",
+        task=task_name,
+        source=source_path,
+        target=output_path,
+    )
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as output_handle:
         for raw_record in iter_records(source_path):
@@ -323,9 +385,24 @@ def normalize_records_to_jsonl(
             for row in normalized_rows:
                 output_handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 stats["normalized_records"] += 1
+            if stats["input_records"] % PREPARE_PROGRESS_INTERVAL == 0:
+                log_prepare_progress(
+                    "JSONL 规范化进度",
+                    task=task_name,
+                    input_records=stats["input_records"],
+                    normalized_records=stats["normalized_records"],
+                    target=output_path.name,
+                )
 
     stats["dropped_records"] = stats["input_records"] - stats["normalized_records"]
     stats["reason_counter"] = dict(reason_counter)
+    log_prepare_progress(
+        "JSONL 规范化完成",
+        task=task_name,
+        input_records=stats["input_records"],
+        normalized_records=stats["normalized_records"],
+        target=output_path,
+    )
     return stats
 
 
@@ -344,6 +421,13 @@ def prepare_supervised_splits(
     eval_source_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     normalizer = get_normalizer(task_name)
+
+    log_prepare_progress(
+        "开始生成监督数据划分",
+        task=task_name,
+        source=source_path,
+        split_mode=split_mode,
+    )
 
     if train_source_path and eval_source_path:
         train_stats = normalize_records_to_jsonl(train_source_path, train_output_path, task_name, waypoint_count)
@@ -382,6 +466,14 @@ def prepare_supervised_splits(
                 reason_counter["dropped_or_empty"] += 1
                 continue
             buffered_rows.extend(normalized_rows)
+            if input_records % PREPARE_PROGRESS_INTERVAL == 0:
+                log_prepare_progress(
+                    "监督划分进度",
+                    task=task_name,
+                    split_mode=normalized_split_mode,
+                    input_records=input_records,
+                    normalized_records=len(buffered_rows),
+                )
 
         if len(buffered_rows) < 2:
             raise ValueError("At least 2 normalized records are required to create train/eval splits.")
@@ -442,6 +534,16 @@ def prepare_supervised_splits(
                 else:
                     train_records += 1
                 normalized_records += 1
+            if input_records % PREPARE_PROGRESS_INTERVAL == 0:
+                log_prepare_progress(
+                    "监督划分进度",
+                    task=task_name,
+                    split_mode=normalized_split_mode,
+                    input_records=input_records,
+                    normalized_records=normalized_records,
+                    train_records=train_records,
+                    eval_records=eval_records,
+                )
 
     manifest = {
         "task_name": task_name,
@@ -458,6 +560,13 @@ def prepare_supervised_splits(
         "eval_records": eval_records,
     }
     write_json(manifest_path, manifest)
+    log_prepare_progress(
+        "监督数据划分完成",
+        task=task_name,
+        train_records=train_records,
+        eval_records=eval_records,
+        manifest=manifest_path,
+    )
     return manifest
 
 
@@ -479,6 +588,13 @@ def prepare_trajectory_eval_split(
     reason_counter: Counter[str] = Counter()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    log_prepare_progress(
+        "开始准备 trajectory eval",
+        source=source_path,
+        target=output_path,
+        split_interval=split_interval,
+        max_samples=max_samples if max_samples > 0 else "all",
+    )
     with output_path.open("w", encoding="utf-8") as output_handle:
         for raw_record in iter_records(source_path):
             input_records += 1
@@ -510,6 +626,13 @@ def prepare_trajectory_eval_split(
                         write_json(manifest_path, manifest)
                         return manifest
                 normalized_records += 1
+            if input_records % PREPARE_PROGRESS_INTERVAL == 0:
+                log_prepare_progress(
+                    "trajectory eval 准备进度",
+                    input_records=input_records,
+                    normalized_records_seen=normalized_records,
+                    selected_records=selected_records,
+                )
 
     manifest = {
         "task_name": "trajectory_eval",
@@ -523,6 +646,12 @@ def prepare_trajectory_eval_split(
         "reason_counter": dict(reason_counter),
     }
     write_json(manifest_path, manifest)
+    log_prepare_progress(
+        "trajectory eval 准备完成",
+        output=output_path,
+        selected_records=selected_records,
+        manifest=manifest_path,
+    )
     return manifest
 
 
@@ -566,6 +695,14 @@ def write_evenly_sampled_jsonl(
     selected_indices = build_evenly_spaced_indices(total_records, selected_records)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    log_prepare_progress(
+        "开始均匀抽样 JSONL",
+        source=source_path,
+        target=output_path,
+        total_records=total_records,
+        selected_records=selected_records,
+    )
+
     next_selection_index = 0
     current_index = 0
     written_records = 0
@@ -580,11 +717,23 @@ def write_evenly_sampled_jsonl(
                 if next_selection_index >= len(selected_indices):
                     break
             current_index += 1
+            if current_index > 0 and current_index % PREPARE_PROGRESS_INTERVAL == 0:
+                log_prepare_progress(
+                    "均匀抽样进度",
+                    source=source_path.name,
+                    scanned_records=current_index,
+                    written_records=written_records,
+                )
 
     if written_records != selected_records:
         raise ValueError(
             f"Failed to sample the expected number of VQA rows: expected={selected_records}, written={written_records}"
         )
+    log_prepare_progress(
+        "均匀抽样完成",
+        target=output_path,
+        written_records=written_records,
+    )
     return written_records
 
 
@@ -600,6 +749,13 @@ def scan_available_trajectory_train_rows(
     traj_eval_holdout_skipped = 0
     available_traj_records = 0
     reason_counter: Counter[str] = Counter()
+
+    log_prepare_progress(
+        "开始扫描可用轨迹训练行",
+        source=traj_source_path,
+        split_interval=split_interval,
+        exclude_interval_holdout=exclude_interval_holdout,
+    )
 
     for raw_record in iter_records(traj_source_path):
         input_records_scanned += 1
@@ -619,14 +775,29 @@ def scan_available_trajectory_train_rows(
                 traj_eval_holdout_skipped += 1
                 continue
             available_traj_records += 1
+        if input_records_scanned % PREPARE_PROGRESS_INTERVAL == 0:
+            log_prepare_progress(
+                "轨迹训练行扫描进度",
+                source=traj_source_path.name,
+                input_records_scanned=input_records_scanned,
+                available_traj_records=available_traj_records,
+                traj_eval_holdout_skipped=traj_eval_holdout_skipped,
+            )
 
-    return {
+    stats = {
         "traj_input_records_scanned": input_records_scanned,
         "traj_normalized_records_seen": traj_normalized_seen,
         "traj_eval_holdout_skipped": traj_eval_holdout_skipped,
         "available_traj_records": available_traj_records,
         "reason_counter": dict(reason_counter),
     }
+    log_prepare_progress(
+        "轨迹训练行扫描完成",
+        source=traj_source_path,
+        available_traj_records=available_traj_records,
+        traj_eval_holdout_skipped=traj_eval_holdout_skipped,
+    )
+    return stats
 
 
 def write_sampled_trajectory_rows(
@@ -641,6 +812,14 @@ def write_sampled_trajectory_rows(
     normalizer = get_normalizer("traj")
     selected_indices = build_evenly_spaced_indices(available_traj_records, selected_records)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    log_prepare_progress(
+        "开始抽样轨迹训练行",
+        source=traj_source_path,
+        target=output_path,
+        available_traj_records=available_traj_records,
+        selected_records=selected_records,
+    )
 
     next_selection_index = 0
     available_index = 0
@@ -674,12 +853,24 @@ def write_sampled_trajectory_rows(
 
             if next_selection_index >= len(selected_indices):
                 break
+            if traj_normalized_seen > 0 and traj_normalized_seen % PREPARE_PROGRESS_INTERVAL == 0:
+                log_prepare_progress(
+                    "轨迹训练行抽样进度",
+                    source=traj_source_path.name,
+                    normalized_seen=traj_normalized_seen,
+                    selected_traj_records=selected_traj_records,
+                )
 
     if selected_traj_records != selected_records:
         raise ValueError(
             "Failed to sample the expected number of trajectory rows: "
             f"expected={selected_records}, written={selected_traj_records}"
         )
+    log_prepare_progress(
+        "轨迹训练行抽样完成",
+        target=output_path,
+        selected_traj_records=selected_traj_records,
+    )
     return selected_traj_records
 
 
@@ -700,19 +891,26 @@ def prepare_mixed_vqa_training_set(
 
     vqa_ratio, traj_ratio = parse_mixing_ratio(mixing_ratio)
     vqa_train_records = count_jsonl_records(vqa_train_path)
-    traj_scan_stats = scan_available_trajectory_train_rows(
-        traj_source_path=traj_source_path,
-        waypoint_count=waypoint_count,
-        split_interval=split_interval,
-        exclude_interval_holdout=exclude_interval_holdout,
-    )
-    available_traj_records = int(traj_scan_stats["available_traj_records"])
-
     if traj_ratio == 0:
         max_complete_ratio_blocks = vqa_train_records // vqa_ratio if vqa_ratio > 0 else 0
         selected_vqa_records = vqa_train_records
         selected_traj_records = 0
+        traj_scan_stats = {
+            "traj_input_records_scanned": 0,
+            "traj_normalized_records_seen": 0,
+            "traj_eval_holdout_skipped": 0,
+            "available_traj_records": 0,
+            "reason_counter": {},
+        }
+        available_traj_records = 0
     else:
+        traj_scan_stats = scan_available_trajectory_train_rows(
+            traj_source_path=traj_source_path,
+            waypoint_count=waypoint_count,
+            split_interval=split_interval,
+            exclude_interval_holdout=exclude_interval_holdout,
+        )
+        available_traj_records = int(traj_scan_stats["available_traj_records"])
         max_complete_ratio_blocks = min(
             vqa_train_records // vqa_ratio,
             available_traj_records // traj_ratio,
@@ -733,15 +931,19 @@ def prepare_mixed_vqa_training_set(
         total_records=vqa_train_records,
         selected_records=selected_vqa_records,
     )
-    selected_traj_records = write_sampled_trajectory_rows(
-        traj_source_path=traj_source_path,
-        output_path=traj_component_output_path,
-        waypoint_count=waypoint_count,
-        split_interval=split_interval,
-        exclude_interval_holdout=exclude_interval_holdout,
-        available_traj_records=available_traj_records,
-        selected_records=selected_traj_records,
-    )
+    if traj_ratio == 0:
+        traj_component_output_path.parent.mkdir(parents=True, exist_ok=True)
+        traj_component_output_path.write_text("", encoding="utf-8")
+    else:
+        selected_traj_records = write_sampled_trajectory_rows(
+            traj_source_path=traj_source_path,
+            output_path=traj_component_output_path,
+            waypoint_count=waypoint_count,
+            split_interval=split_interval,
+            exclude_interval_holdout=exclude_interval_holdout,
+            available_traj_records=available_traj_records,
+            selected_records=selected_traj_records,
+        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mixed_train_records = 0

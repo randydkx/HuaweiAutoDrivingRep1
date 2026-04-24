@@ -1,0 +1,177 @@
+"evaluation_label","id","prompt","prediction","reference","ade","fde","image"
+"trajectory_transfer","7471ee33e98d5eb9","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (0.03,0.00)  and current accelerate is: (0.16,-0.03)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+0.01,+0.00),(+0.12,+0.00),(+0.44,+0.00),(+0.98,+0.00),(+1.74,+0.00),(+2.69,+0.00),(+3.77,+0.00),(+4.94,+0.00)]","trajectory:[(+0.06,+0.00),(+0.32,+0.01),(+0.81,+0.01),(+1.41,+0.02),(+2.06,+0.02),(+2.75,+0.02),(+3.49,+0.00),(+4.26,-0.01)]","0.29934916111122856","0.6800735254367728","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.07.09.20.59.12_veh-38_01713_01842/CAM_F0/efa20ea5f8dd5878.jpg""]"
+"trajectory_transfer","4ee5ce0091a6554c","Here is front views of a driving vehicle:
+<image>
+The navigation information is: right
+The current position is (0.00,0.00)
+Current velocity is: (4.97,-0.03)  and current accelerate is: (-0.91,-0.69)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+2.24,-0.07),(+4.26,-0.28),(+6.05,-0.64),(+7.63,-1.14),(+9.01,-1.77),(+10.20,-2.51),(+11.20,-3.35),(+11.99,-4.26)]","trajectory:[(+2.23,-0.04),(+4.21,-0.22),(+6.06,-0.70),(+7.62,-1.55),(+8.77,-2.81),(+9.49,-4.52),(+9.83,-6.68),(+9.97,-9.22)]","1.5920105261698252","5.355557860764834","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.08.17.14.45.12_veh-42_01119_01535/CAM_F0/732f23edb4d45e36.jpg""]"
+"trajectory_transfer","04e3271b53a25ef2","Here is front views of a driving vehicle:
+<image>
+The navigation information is: left
+The current position is (0.00,0.00)
+Current velocity is: (5.30,-0.12)  and current accelerate is: (0.14,-0.65)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+2.58,-0.05),(+5.13,-0.18),(+7.63,-0.35),(+10.06,-0.54),(+12.40,-0.74),(+14.64,-0.94),(+16.73,-1.13),(+18.62,-1.31)]","trajectory:[(+2.58,-0.04),(+5.15,-0.14),(+7.76,-0.27),(+10.41,-0.43),(+13.05,-0.59),(+15.60,-0.73),(+18.03,-0.86),(+20.35,-0.95)]","0.6648536469248557","1.7670597047072296","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.23.16.54.19_veh-35_01277_01592/CAM_F0/3e064b8e54fc587d.jpg""]"
+"trajectory_transfer","86e2960584b75bbc","Here is front views of a driving vehicle:
+<image>
+The navigation information is: right
+The current position is (0.00,0.00)
+Current velocity is: (2.87,-0.06)  and current accelerate is: (-0.52,0.08)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+1.32,+0.01),(+2.50,+0.03),(+3.50,+0.05),(+4.30,+0.07),(+4.90,+0.08),(+5.30,+0.09),(+5.51,+0.10),(+5.56,+0.10)]","trajectory:[(+1.35,+0.02),(+2.50,+0.06),(+3.42,+0.12),(+4.06,+0.18),(+4.42,+0.21),(+4.57,+0.25),(+4.58,+0.27),(+4.55,+0.27)]","0.45577125383936623","1.0242070103255492","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.09.17.37.09_veh-12_01801_01925/CAM_F0/98983de715d55a03.jpg""]"
+"trajectory_transfer","c367f43673bd5582","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (3.82,-0.07)  and current accelerate is: (-0.61,0.12)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+1.75,+0.00),(+3.32,+0.00),(+4.70,+0.00),(+5.87,+0.00),(+6.82,+0.00),(+7.56,+0.00),(+8.10,+0.00),(+8.44,+0.00)]","trajectory:[(+1.77,-0.02),(+3.42,-0.04),(+4.92,-0.06),(+6.28,-0.06),(+7.46,-0.06),(+8.40,-0.07),(+9.13,-0.07),(+9.68,-0.08)]","0.5673826841400085","1.2425779653607256","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.14.19.22.11_veh-38_02051_02264/CAM_F0/b3fd937a3b725412.jpg""]"
+"trajectory_transfer","49ebd33c59d85929","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (1.26,-0.04)  and current accelerate is: (-0.30,0.13)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+0.57,+0.00),(+1.08,+0.00),(+1.53,+0.00),(+1.92,+0.00),(+2.25,+0.00),(+2.52,+0.00),(+2.72,+0.00),(+2.84,+0.00)]","trajectory:[(+0.52,-0.01),(+1.05,+0.00),(+1.63,+0.02),(+2.26,+0.02),(+2.95,+0.03),(+3.71,+0.03),(+4.64,+0.04),(+5.77,+0.06)]","0.9082012322115653","2.9306142700805915","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.07.16.16.27.22_veh-26_03836_05047/CAM_F0/9528fcf5f0165aad.jpg""]"
+"trajectory_transfer","caee5533809b5600","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (7.21,-0.13)  and current accelerate is: (-0.24,-0.04)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+3.47,-0.01),(+6.86,-0.06),(+10.16,-0.14),(+13.36,-0.24),(+16.42,-0.35),(+19.30,-0.46),(+21.93,-0.56),(+24.30,-0.65)]","trajectory:[(+3.56,-0.02),(+6.99,-0.11),(+10.21,-0.26),(+13.17,-0.46),(+15.88,-0.68),(+18.36,-0.89),(+20.58,-1.07),(+22.49,-1.21)]","0.7068539976458733","1.8946503635235732","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.09.19.40.26_veh-12_00279_01212/CAM_F0/6eb82fae53cd51bd.jpg""]"
+"trajectory_transfer","21cf85ffc216578b","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (2.24,-0.08)  and current accelerate is: (-0.95,-0.05)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+0.96,+0.00),(+1.70,+0.00),(+2.22,+0.00),(+2.53,+0.00),(+2.66,+0.00),(+2.67,+0.00),(+2.65,+0.00),(+2.64,+0.00)]","trajectory:[(+0.97,-0.01),(+1.74,-0.01),(+2.33,+0.00),(+2.77,-0.02),(+3.13,-0.03),(+3.44,-0.03),(+3.68,-0.02),(+3.85,-0.02)]","0.48601314817836466","1.2101652779682617","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.14.19.22.11_veh-38_03242_03907/CAM_F0/512adb7d4ae5569f.jpg""]"
+"trajectory_transfer","bcca04adcf5e5604","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (0.36,-0.01)  and current accelerate is: (1.02,-0.02)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+0.39,+0.00),(+1.23,+0.00),(+2.50,+0.00),(+4.15,+0.00),(+6.11,+0.00),(+8.32,+0.00),(+10.72,+0.00),(+13.26,+0.00)]","trajectory:[(+0.32,+0.00),(+1.11,+0.01),(+2.38,+0.02),(+4.09,+0.03),(+6.19,+0.06),(+8.61,+0.09),(+11.20,+0.10),(+13.91,+0.09)]","0.24116312253485334","0.656201188660917","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.09.15.14.50.05_veh-28_00083_00152/CAM_F0/c909c2c69c5c5c90.jpg""]"
+"trajectory_transfer","46571abcea1753ef","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (11.81,-0.18)  and current accelerate is: (-0.51,0.44)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+5.70,+0.04),(+11.28,+0.16),(+16.76,+0.34),(+22.14,+0.56),(+27.44,+0.81),(+32.66,+1.07),(+37.81,+1.34),(+42.90,+1.61)]","trajectory:[(+5.64,+0.07),(+11.27,+0.24),(+16.88,+0.49),(+22.56,+0.77),(+28.27,+1.14),(+34.01,+1.55),(+39.76,+1.96),(+45.50,+2.38)]","0.9866472891288951","2.7116231301565503","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.07.16.00.51.05_veh-17_01938_03243/CAM_F0/8686461be04950e2.jpg""]"
+"trajectory_transfer","8a97cfbd563e5d12","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (5.67,-0.09)  and current accelerate is: (-0.47,0.00)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+2.69,+0.00),(+5.23,-0.01),(+7.59,-0.02),(+9.77,-0.03),(+11.76,-0.04),(+13.56,-0.05),(+15.16,-0.06),(+16.56,-0.07)]","trajectory:[(+2.75,-0.02),(+5.45,-0.04),(+8.03,-0.06),(+10.41,-0.07),(+12.56,-0.11),(+14.47,-0.15),(+16.09,-0.17),(+17.38,-0.17)]","0.6061796656256584","0.8260750571225356","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.09.17.23.18_veh-38_02526_03027/CAM_F0/48414560709350b5.jpg""]"
+"trajectory_transfer","4cd7dcbcbef05f49","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (5.53,-0.11)  and current accelerate is: (-0.56,-0.26)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+2.61,+0.00),(+5.04,+0.00),(+7.26,+0.00),(+9.24,+0.00),(+10.98,+0.00),(+12.48,+0.00),(+13.73,+0.00),(+14.74,+0.00)]","trajectory:[(+2.68,-0.01),(+5.16,-0.01),(+7.37,-0.01),(+9.21,-0.01),(+10.67,-0.01),(+11.71,+0.00),(+12.43,+0.01),(+12.91,+0.00)]","0.567925340004384","1.83","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.14.13.28.41_veh-12_04903_05107/CAM_F0/7496c0ad09a55d01.jpg""]"
+"trajectory_transfer","ac0c803827d65b80","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (0.00,0.00)  and current accelerate is: (0.01,-0.02)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+0.00,+0.00),(+0.01,+0.00),(+0.07,+0.00),(+0.42,+0.00),(+1.20,+0.00),(+2.42,+0.00),(+4.10,+0.00),(+6.24,+0.00)]","trajectory:[(+0.00,+0.00),(+0.01,+0.00),(+0.17,+0.00),(+0.71,-0.01),(+1.61,-0.03),(+2.84,-0.05),(+4.39,-0.06),(+6.27,-0.07)]","0.19956672087522692","0.07615773105863884","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.05.12.22.00.38_veh-35_01008_01518/CAM_F0/2d0a6d59f8855310.jpg""]"
+"trajectory_transfer","b79eafe4d94f5f5e","Here is front views of a driving vehicle:
+<image>
+The navigation information is: left
+The current position is (0.00,0.00)
+Current velocity is: (0.00,0.00)  and current accelerate is: (0.10,0.00)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+0.00,+0.00),(+0.01,+0.00),(+0.06,+0.00),(+0.36,+0.00),(+1.01,+0.00),(+1.99,+0.01),(+3.24,+0.03),(+4.70,+0.07)]","trajectory:[(+0.01,+0.00),(+0.09,+0.00),(+0.54,+0.02),(+1.45,+0.06),(+2.73,+0.14),(+4.30,+0.30),(+6.00,+0.56),(+7.71,+0.94)]","1.4574404264291458","3.1332092173999486","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.07.16.16.01.30_veh-38_00356_02486/CAM_F0/7528b23681135d51.jpg""]"
+"trajectory_transfer","99b91d85493757fd","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (3.76,-0.07)  and current accelerate is: (1.99,0.01)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+2.10,+0.00),(+4.66,+0.00),(+7.66,+0.00),(+11.05,+0.00),(+14.79,+0.00),(+18.84,+0.00),(+23.15,+0.00),(+27.71,+0.00)]","trajectory:[(+2.10,+0.01),(+4.68,+0.01),(+7.74,+0.01),(+11.24,-0.01),(+15.17,-0.03),(+19.47,-0.05),(+24.09,-0.08),(+28.96,-0.15)]","0.4398469451241728","1.2589678312014172","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.06.14.18.13.35_veh-26_02033_02313/CAM_F0/8362ec3ae56f5802.jpg""]"
+"trajectory_transfer","f72f1ebbb5505be6","Here is front views of a driving vehicle:
+<image>
+The navigation information is: straight
+The current position is (0.00,0.00)
+Current velocity is: (2.36,-0.05)  and current accelerate is: (0.35,-0.22)
+Predict the optimal driving action for the next 4 seconds with 8 new waypoints.
+Respond with exactly one line.
+Start the line with trajectory:[ and end it with ].
+Write exactly 8 waypoint pairs inside the brackets.
+Each pair must use signed decimals with exactly 2 decimal places, with no zero-padding before the integer part (for example: (+7.35,-0.15), (+0.00, +12.40)).
+Do not output any extra words.","trajectory:[(+1.20,-0.01),(+2.44,-0.04),(+3.71,-0.09),(+4.99,-0.17),(+6.28,-0.27),(+7.57,-0.39),(+8.86,-0.52),(+10.14,-0.66)]","trajectory:[(+1.21,-0.02),(+2.55,-0.11),(+4.00,-0.35),(+5.52,-0.80),(+7.01,-1.37),(+8.45,-2.03),(+9.84,-2.74),(+11.20,-3.45)]","1.2437416159887642","2.9845770219580525","[""obs://yw-2030-extern/Partner_Zhu/navsim/navsim-data/sensor_blobs/trainval/2021.07.09.20.59.12_veh-38_01208_01692/CAM_F0/f0dac5610b235840.jpg""]"

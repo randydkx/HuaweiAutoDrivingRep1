@@ -149,7 +149,7 @@ def infer_expected_format(record: Dict[str, Any], dataset_path: Path) -> str:
 def dataset_native_prefix(expected_format: str) -> str:
 	if expected_format == "pt_heading":
 		return "Here is the planning trajectory [PT, "
-	return "trajectory:"
+	return vqa_swift.TRAJECTORY_ASSISTANT_PREFIX
 
 
 def iter_sampled_records(dataset_path: Path, max_samples: int, stride: int) -> Iterator[Tuple[int, Dict[str, Any]]]:
@@ -172,20 +172,11 @@ def normalize_record_for_inference(record: Dict[str, Any], dataset_path: Path) -
 
 
 def extract_xy_points(text: str) -> List[Tuple[float, float]]:
-	return vqa_swift.extract_eval_trajectory_points(text)
+	return vqa_swift.extract_eval_trajectory_points(text, 8)
 
 
 def extract_xy_points_relaxed(text: str) -> List[Tuple[float, float]]:
-	strict_points = extract_xy_points(text)
-	if strict_points:
-		return strict_points
-	pairs: List[Tuple[float, float]] = []
-	for chunk in PAREN_CONTENT_PATTERN.findall(str(text or "")):
-		numbers = FLOAT_PATTERN.findall(chunk)
-		if len(numbers) < 2:
-			continue
-		pairs.append((float(numbers[0]), float(numbers[1])))
-	return pairs
+	return vqa_swift.extract_relaxed_trajectory_points(text)
 
 
 def extract_pt_heading_points(text: str) -> List[Tuple[float, float, float]]:
@@ -232,35 +223,12 @@ def build_generation_inputs(
 	device: torch.device,
 	assistant_prefix: str,
 ) -> Dict[str, Any]:
-	if not assistant_prefix:
-		return vqa_swift.prepare_generation_inputs(processor, sample, device)
-
-	messages = vqa_swift.build_messages(sample, sample.get("data_path", ""))
-	messages = vqa_swift.materialize_generation_messages(messages)
-	messages.append({"role": "assistant", "content": [{"type": "text", "text": assistant_prefix}]})
-	prepared = processor.apply_chat_template(
-		messages,
-		tokenize=True,
-		continue_final_message=True,
-		return_dict=True,
-		return_tensors="pt",
-		video_fps=2,
+	return vqa_swift.prepare_generation_inputs(
+		processor,
+		sample,
+		device,
+		assistant_prefix=assistant_prefix or None,
 	)
-	keep_keys = {
-		"input_ids", "attention_mask",
-		"pixel_values", "image_grid_thw",
-		"pixel_values_videos", "video_grid_thw",
-		"second_per_grid_ts",
-	}
-	inputs: Dict[str, Any] = {}
-	for key, value in prepared.items():
-		if key not in keep_keys:
-			continue
-		if torch.is_tensor(value):
-			inputs[key] = value.to(device)
-		else:
-			inputs[key] = value
-	return inputs
 
 
 def generate_answer(
@@ -273,7 +241,10 @@ def generate_answer(
 	assistant_prefix: str,
 ) -> Dict[str, Any]:
 	normalized = normalize_record_for_inference(record, dataset_path)
-	source, human_prompt, reference_answer = vqa_swift.prepare_generation_source(normalized)
+	source, human_prompt, reference_answer = vqa_swift.prepare_generation_source(
+		normalized,
+		assistant_prefix=assistant_prefix or None,
+	)
 	inputs = build_generation_inputs(processor, source, device, assistant_prefix)
 	with torch.inference_mode():
 		generated_ids = model.generate(
@@ -287,7 +258,10 @@ def generate_answer(
 		generated_ids[0, prompt_len:],
 		skip_special_tokens=True,
 	).strip()
-	generated_answer = f"{assistant_prefix}{generated_suffix}".strip() if assistant_prefix else generated_suffix
+	generated_answer = vqa_swift.format_generation_text_for_metrics(
+		generated_suffix,
+		assistant_prefix or None,
+	)
 	return {
 		"human_prompt": human_prompt,
 		"reference_answer": reference_answer,
@@ -413,7 +387,7 @@ def evaluate_dataset(
 		if generated_answer:
 			non_empty_count += 1
 			common_output_counter[generated_answer] += 1
-		if generated_answer.lower() in {"trajectory", "trajectory:"}:
+		if generated_answer.lower() in {"trajectory", "trajectory:", vqa_swift.TRAJECTORY_ASSISTANT_PREFIX.lower()}:
 			prefix_only_count += 1
 		if row["trajectory_like"]:
 			trajectory_like_count += 1

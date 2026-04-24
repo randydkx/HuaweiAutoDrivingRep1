@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+PYTHON_BIN="$SCRIPT_DIR/.venv/autodriving/bin/python"
+TASK_NAME="${TASK_NAME:-coc}"
+
+# navsim_traj_85k.train.mix_component.swift.train.jsonl
+
+case "$TASK_NAME" in
+	vqa)
+		DEFAULT_MODEL_PATH="/home/ma-user/work/model/qwen2_5_vl_7b/qwen/Qwen2.5-VL-7B-Instruct"
+		DEFAULT_TRAIN_JSONL_PATH="/home/ma-user/work/data/dataset_navsim_recogdrive_updated.singleturn_sft.jsonl"
+		DEFAULT_DATASET_NAME="recogdrive_vqa"
+		# DEFAULT_OUTPUT_DIR="obs://yw-2030-extern/Partern_Sjtu/group_six/vqa_after_train_traj"
+		DEFAULT_OUTPUT_DIR="/cache/output/qwen_vqa_after_train_traj"
+		DEFAULT_MIXING_RATIO="1:1"
+		DEFAULT_MIX_TRAJ_SOURCE_PATH="/home/ma-user/work/data/navsim_traj_85k.train.jsonl"
+		DEFAULT_MIX_TRAJ_SOURCE_PRE_SPLIT="true"
+		DEFAULT_TRAJECTORY_EVAL_SOURCE_PATH=""
+		DEFAULT_TRAJECTORY_EVAL_JSONL_PATH="/home/ma-user/work/data/navsim_traj_85k.eval.jsonl"
+		DEFAULT_TRAJECTORY_EVAL_MAX_SAMPLES="171"
+		DEFAULT_STEP_GENERATION_MAX_SAMPLES="16"
+		DEFAULT_GENERATION_MAX_NEW_TOKENS="256"
+		DEFAULT_STEP_GENERATION_MAX_NEW_TOKENS="256"
+		DEFAULT_MAX_LENGTH="3000"
+		DEFAULT_TRAIN_TRAJ_FIRST_STEPS="0"
+		;;
+	coc)
+		DEFAULT_MODEL_PATH="/home/ma-user/work/model/qwen2_5_vl_7b/qwen/Qwen2.5-VL-7B-Instruct"
+		DEFAULT_TRAIN_JSONL_PATH="/home/ma-user/work/data/navsim_coc_42106_updated.jsonl"
+		DEFAULT_DATASET_NAME="navsim_coc_8pt"
+		DEFAULT_OUTPUT_DIR="/cache/output/qwen_coc_new_run"
+		DEFAULT_MIXING_RATIO=""
+		DEFAULT_MIX_TRAJ_SOURCE_PATH=""
+		DEFAULT_MIX_TRAJ_SOURCE_PRE_SPLIT="false"
+		DEFAULT_TRAJECTORY_EVAL_SOURCE_PATH=""
+		DEFAULT_TRAJECTORY_EVAL_JSONL_PATH="/home/ma-user/work/data/navsim_traj_85k.eval.jsonl"
+		DEFAULT_TRAJECTORY_EVAL_MAX_SAMPLES="171"
+		DEFAULT_STEP_GENERATION_MAX_SAMPLES="16"
+		DEFAULT_GENERATION_MAX_NEW_TOKENS="512"
+		DEFAULT_STEP_GENERATION_MAX_NEW_TOKENS="512"
+		DEFAULT_MAX_LENGTH="3600"
+		DEFAULT_TRAIN_TRAJ_FIRST_STEPS="0"
+		;;
+	*)
+		DEFAULT_MODEL_PATH="/home/ma-user/work/model/qwen2_5_vl_7b/qwen/Qwen2.5-VL-7B-Instruct"
+		DEFAULT_TRAIN_JSONL_PATH="/home/ma-user/work/data/dataset_navsim_recogdrive_updated.singleturn_sft.jsonl"
+		DEFAULT_DATASET_NAME="$TASK_NAME"
+		DEFAULT_OUTPUT_DIR="/cache/output/qwen_${TASK_NAME}"
+		DEFAULT_MIXING_RATIO=""
+		DEFAULT_MIX_TRAJ_SOURCE_PATH=""
+		DEFAULT_MIX_TRAJ_SOURCE_PRE_SPLIT="false"
+		DEFAULT_TRAJECTORY_EVAL_SOURCE_PATH=""
+		DEFAULT_TRAJECTORY_EVAL_JSONL_PATH=""
+		DEFAULT_TRAJECTORY_EVAL_MAX_SAMPLES="0"
+		DEFAULT_STEP_GENERATION_MAX_SAMPLES="16"
+		DEFAULT_GENERATION_MAX_NEW_TOKENS="256"
+		DEFAULT_STEP_GENERATION_MAX_NEW_TOKENS="256"
+		DEFAULT_MAX_LENGTH="3000"
+		DEFAULT_TRAIN_TRAJ_FIRST_STEPS="0"
+		;;
+esac
+
+export TASK_NAME
+export MODEL_PATH="${MODEL_PATH:-$DEFAULT_MODEL_PATH}"
+export TRAIN_JSONL_PATH="${TRAIN_JSONL_PATH:-$DEFAULT_TRAIN_JSONL_PATH}"
+export DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
+export WAYPOINT_COUNT="${WAYPOINT_COUNT:-8}"
+export SPLIT_MODE="${SPLIT_MODE:-interval}"
+export SPLIT_INTERVAL="${SPLIT_INTERVAL:-500}"
+export TRAIN_SPLIT_PATH="${TRAIN_SPLIT_PATH:-}"
+export EVAL_SPLIT_PATH="${EVAL_SPLIT_PATH:-}"
+export MIXING_RATIO="${MIXING_RATIO:-${DEFAULT_MIXING_RATIO:-}}"
+if [[ -n "$MIXING_RATIO" && -z "${MIX_TRAJ_SOURCE_PATH:-}" ]]; then
+	export MIX_TRAJ_SOURCE_PATH="${DEFAULT_MIX_TRAJ_SOURCE_PATH:-$DEFAULT_TRAJECTORY_EVAL_SOURCE_PATH}"
+else
+	export MIX_TRAJ_SOURCE_PATH="${MIX_TRAJ_SOURCE_PATH:-}"
+fi
+export MIX_TRAJ_SOURCE_PRE_SPLIT="${MIX_TRAJ_SOURCE_PRE_SPLIT:-${DEFAULT_MIX_TRAJ_SOURCE_PRE_SPLIT:-false}}"
+export TRAJECTORY_EVAL_SOURCE_PATH="${TRAJECTORY_EVAL_SOURCE_PATH:-$DEFAULT_TRAJECTORY_EVAL_SOURCE_PATH}"
+export TRAJECTORY_EVAL_JSONL_PATH="${TRAJECTORY_EVAL_JSONL_PATH:-${DEFAULT_TRAJECTORY_EVAL_JSONL_PATH:-}}"
+export TRAJECTORY_EVAL_SPLIT_INTERVAL="${TRAJECTORY_EVAL_SPLIT_INTERVAL:-500}"
+export TRAJECTORY_EVAL_MAX_SAMPLES="${TRAJECTORY_EVAL_MAX_SAMPLES:-${DEFAULT_TRAJECTORY_EVAL_MAX_SAMPLES:-0}}"
+export TRAIN_TRAJ_FIRST_STEPS="${TRAIN_TRAJ_FIRST_STEPS:-${DEFAULT_TRAIN_TRAJ_FIRST_STEPS:-0}}"
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+IFS=',' read -ra _DEVICES <<< "$ASCEND_RT_VISIBLE_DEVICES"
+NPROC_PER_NODE="${#_DEVICES[@]}"
+
+export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1800}"
+export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-1800}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
+export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export WANDB_MODE="${WANDB_MODE:-online}"
+export WANDB_PROJECT="${WANDB_PROJECT:-qwen2.5VL_SFT}"
+export WANDB_DIR="${WANDB_DIR:-/home/ma-user/work/qwen_VQA/output/wandb}"
+export AUTO_RESUME="${AUTO_RESUME:-true}"
+export RESUME_FROM_CHECKPOINT="${RESUME_FROM_CHECKPOINT:-auto}"
+export REPORT_TO="${REPORT_TO:-wandb}"
+export OUTPUT_DIR="${OUTPUT_DIR:-$DEFAULT_OUTPUT_DIR}"
+export TUNER_TYPE="${TUNER_TYPE:-full}"
+export PER_DEVICE_TRAIN_BATCH_SIZE="${PER_DEVICE_TRAIN_BATCH_SIZE:-2}"
+export PER_DEVICE_EVAL_BATCH_SIZE="${PER_DEVICE_EVAL_BATCH_SIZE:-2}"
+export GRADIENT_ACCUMULATION_STEPS="${GRADIENT_ACCUMULATION_STEPS:-4}"
+export LEARNING_RATE="${LEARNING_RATE:-5e-6}"
+export EPOCHS="${EPOCHS:-1}"
+export SAMPLING_RATE="${SAMPLING_RATE:-1.0}"
+export MAX_STEPS="${MAX_STEPS:--1}"
+export FREEZE_VISION="${FREEZE_VISION:-false}"
+export OPTIM="${OPTIM:-adamw_torch}"
+export ATTN_IMPLEMENTATION="${ATTN_IMPLEMENTATION:-sdpa}"
+export DEEPSPEED_CONFIG="${DEEPSPEED_CONFIG:-$SCRIPT_DIR/ds_config_zero3.json}"
+export USE_FSDP="${USE_FSDP:-false}"
+export FSDP_MODE="${FSDP_MODE:-shard_grad_op}"
+export FSDP_BACKWARD_PREFETCH="${FSDP_BACKWARD_PREFETCH:-backward_pre}"
+export FSDP_FORWARD_PREFETCH="${FSDP_FORWARD_PREFETCH:-false}"
+export FSDP_LIMIT_ALL_GATHERS="${FSDP_LIMIT_ALL_GATHERS:-true}"
+export FSDP_USE_ORIG_PARAMS="${FSDP_USE_ORIG_PARAMS:-true}"
+export FSDP_CPU_RAM_EFFICIENT_LOADING="${FSDP_CPU_RAM_EFFICIENT_LOADING:-false}"
+export FSDP_SYNC_MODULE_STATES="${FSDP_SYNC_MODULE_STATES:-true}"
+export FSDP_ACTIVATION_CHECKPOINTING="${FSDP_ACTIVATION_CHECKPOINTING:-false}"
+export LOGGING_STEPS="${LOGGING_STEPS:-10}"
+export EVAL_STEPS="${EVAL_STEPS:-50}"
+export EVAL_RATIO="${EVAL_RATIO:-0.01}"
+export SAVE_STEPS="${SAVE_STEPS:-50}"
+export SAVE_STRATEGY="${SAVE_STRATEGY:-steps}"
+export SAVE_ONLY_MODEL="${SAVE_ONLY_MODEL:-false}"
+export SAVE_TOTAL_LIMIT=100
+export MAX_EVALUATION_EXAMPLES="${MAX_EVALUATION_EXAMPLES:-5000}"
+export STEP_GENERATION_MAX_SAMPLES="${STEP_GENERATION_MAX_SAMPLES:-${DEFAULT_STEP_GENERATION_MAX_SAMPLES:-16}}"
+export GENERATION_MAX_NEW_TOKENS="${GENERATION_MAX_NEW_TOKENS:-${DEFAULT_GENERATION_MAX_NEW_TOKENS:-256}}"
+export STEP_GENERATION_MAX_NEW_TOKENS="${STEP_GENERATION_MAX_NEW_TOKENS:-${DEFAULT_STEP_GENERATION_MAX_NEW_TOKENS:-256}}"
+# 训练样本是否能够准确预测出来就看这个了
+export TRAIN_GENERATION_EVAL_MAX_SAMPLES="${TRAIN_GENERATION_EVAL_MAX_SAMPLES:-8}"
+export DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-4}"
+export FSDP_STATE_DICT_TYPE="${FSDP_STATE_DICT_TYPE:-SHARDED_STATE_DICT}"
+export MERGE_FINAL_FSDP_WEIGHTS="${MERGE_FINAL_FSDP_WEIGHTS:-true}"
+export MAX_LENGTH="${MAX_LENGTH:-${DEFAULT_MAX_LENGTH:-3000}}"
+export DATASET_NUM_PROC="${DATASET_NUM_PROC:-1}"
+export GRADIENT_CHECKPOINTING="${GRADIENT_CHECKPOINTING:-true}"
+export DDP_BACKEND="${DDP_BACKEND:-hccl}"
+export LR_SCHEDULER_TYPE="${LR_SCHEDULER_TYPE:-cosine}"
+export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
+export MASTER_PORT="${MASTER_PORT:-29500}"
+
+resolve_latest_checkpoint() {
+	local output_dir="$1"
+	local latest_checkpoint=""
+	shopt -s nullglob
+	local checkpoints=("$output_dir"/checkpoint-*)
+	shopt -u nullglob
+	if [[ ${#checkpoints[@]} -eq 0 ]]; then
+		return 1
+	fi
+	printf '%s\n' "${checkpoints[@]}" | sort -V | tail -n 1
+}
+
+if [[ "${AUTO_RESUME,,}" == "true" && ( -z "${RESUME_FROM_CHECKPOINT:-}" || "${RESUME_FROM_CHECKPOINT,,}" == "auto" ) ]]; then
+	if LATEST_CHECKPOINT="$(resolve_latest_checkpoint "$OUTPUT_DIR")"; then
+		export RESUME_FROM_CHECKPOINT="$LATEST_CHECKPOINT"
+		export AUTO_RESUME="false"
+	fi
+fi
+
+if [[ "${TASK_NAME}" == "coc" && "${STEP_GENERATION_MAX_SAMPLES}" -lt 85 ]]; then
+	echo "=== 注意: 训练中显示的 eval_coc ADE 仅基于随机抽样的 ${STEP_GENERATION_MAX_SAMPLES}/85 个验证样本，不是全量 COC 验证集指标，数值会明显抖动。若需稳定趋势，请将 STEP_GENERATION_MAX_SAMPLES 设为 85。 ==="
+fi
+
+echo "=== 使用 $NPROC_PER_NODE 张 NPU: $ASCEND_RT_VISIBLE_DEVICES ==="
+echo "=== 启动任务: task=$TASK_NAME model=$MODEL_PATH train_jsonl=$TRAIN_JSONL_PATH dataset_name=$DATASET_NAME split_mode=$SPLIT_MODE split_interval=$SPLIT_INTERVAL mixing_ratio=${MIXING_RATIO:-none} train_traj_first_steps=$TRAIN_TRAJ_FIRST_STEPS ==="
+echo "=== ms-swift 全参微调: tuner=$TUNER_TYPE output=$OUTPUT_DIR deepspeed=$DEEPSPEED_CONFIG fsdp=$USE_FSDP/$FSDP_MODE bs=$PER_DEVICE_TRAIN_BATCH_SIZE x $NPROC_PER_NODE x $GRADIENT_ACCUMULATION_STEPS lr=$LEARNING_RATE ==="
+echo "=== 评估配置: trajectory_eval_jsonl=${TRAJECTORY_EVAL_JSONL_PATH:-none} trajectory_eval_max_samples=$TRAJECTORY_EVAL_MAX_SAMPLES step_generation_max_samples=$STEP_GENERATION_MAX_SAMPLES max_length=$MAX_LENGTH ==="
+echo "=== 恢复配置: auto_resume=$AUTO_RESUME resume_from_checkpoint=${RESUME_FROM_CHECKPOINT:-none} wandb_run_id=${WANDB_RUN_ID:-auto-detect} ==="
+echo "=== 阶段 1/2: 准备 swift_data 缓存。首次运行或缓存失效时会持续打印进度，请等待完成。 ==="
+
+"$PYTHON_BIN" -u vqa_swift.py --prepare-only
+
+echo "=== 阶段 2/2: 启动分布式训练 ==="
+
+exec "$PYTHON_BIN" -u -m torch.distributed.run \
+	--nproc_per_node="$NPROC_PER_NODE" \
+	--master_addr="$MASTER_ADDR" \
+	--master_port="$MASTER_PORT" \
+	vqa_swift.py --skip-prepare
